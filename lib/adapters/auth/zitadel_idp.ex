@@ -111,7 +111,7 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
 
   @type state :: %{
           issuer: String.t(),
-          service_pat: String.t(),
+          service_pat: Feather.Secret.t(),
           project_id: String.t(),
           required_scope: String.t() | nil,
           require_email_verified: boolean(),
@@ -134,7 +134,7 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
   @impl true
   def init_session(opts) do
     issuer = opts |> Keyword.fetch!(:issuer) |> String.trim_trailing("/")
-    service_pat = Keyword.fetch!(opts, :service_pat)
+    service_pat = opts |> Keyword.fetch!(:service_pat) |> Feather.Secret.wrap()
     project_id = Keyword.fetch!(opts, :project_id)
     required_scope = Keyword.get(opts, :required_scope, "mail.access")
     require_email_verified = Keyword.get(opts, :require_email_verified, true)
@@ -208,7 +208,7 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
   end
 
   defp service_request(state, method, path, opts \\ []) do
-    request(state, method, path, [auth: {:bearer, state.service_pat}] ++ opts)
+    request(state, method, path, [auth: bearer(state)] ++ opts)
   end
 
   # ============ User resolution ============
@@ -395,4 +395,6 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
   end
 
   defp check_email_verified(:unknown, _, _), do: {:error, :invalid_credentials}
+
+  defp bearer(state), do: {:bearer, Feather.Secret.reveal(state.service_pat)}
 end
