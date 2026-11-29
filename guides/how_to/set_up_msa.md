@@ -97,6 +97,14 @@ cacertfile: "/usr/local/share/certs/ca-root-nss.crt"
 
 ```
 
+`tls: :always` on a `protocol: :tcp` listener means STARTTLS is required:
+it is offered in the EHLO reply, AUTH is offered only after it, and MAIL
+before it is refused with `530 5.7.0 Must issue a STARTTLS command first`.
+(Before this was so, `:always` on `:tcp` offered AUTH in clear text and no
+STARTTLS.) For implicit TLS on port 465, set `port: 465` and
+`protocol: :ssl`; the listener takes its certificate from the same
+`tls_options`.
+
 ## TLS Cerificates
 For production use cases its best to use a certificate signed by a public CAs such as Let's Encrypt.
 Generating the Let's Encrypt certificates it out of scope of the documentation, but you can use tools such as certbot.

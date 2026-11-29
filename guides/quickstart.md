@@ -58,7 +58,10 @@ config :feather, :smtp_server,
   protocol: :tcp,
   domain: domain,
   sessionoptions: [
-    tls: :optional
+    # No certificate in this example, so no STARTTLS. With tls_options
+    # (keyfile, certfile), use :if_available, or :always to require TLS;
+    # see config/examples/server.exs.
+    tls: :never
   ],
   pipeline: [
     {FeatherAdapters.Access.SimpleAccess, allowed: [~r/.*/]},
