@@ -69,6 +69,18 @@ Logs to a specified file with automatic directory creation.
  level: :info}
 ```
 
+The file is opened for each entry and closed again, so it can be rotated
+by renaming it, with nothing to signal: the next entry creates a new file
+under the old name. With newsyslog(8), for example (`N`: no process to
+signal):
+
+```
+/var/log/feather/mail.log  feather:feather  640  7  *  @T00  JCN
+```
+
+Feather's own log file (`/var/log/feather/feather.log`, `Feather.Logger`)
+is written the same way.
+
 ### Syslog Backend
 
 Logs to system syslog with configurable facility.

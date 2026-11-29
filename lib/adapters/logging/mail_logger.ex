@@ -19,7 +19,9 @@ defmodule FeatherAdapters.Logging.MailLogger do
   ## Backends
 
     * `:console` - Log to Elixir Logger
-    * `:file` - Log to file (requires :file_path option)
+    * `:file` - Log to file (requires the `:path` option). The file is
+      opened for each entry, so it can be rotated by renaming it, without a
+      signal (newsyslog's `N` flag).
     * `:syslog` - Log to syslog (requires :syslog_facility option)
     * `:database` - Log to database (requires :repo option)
     * Custom module implementing log/2 callback
