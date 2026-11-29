@@ -17,6 +17,8 @@ tls_cert_path = System.get_env("FEATHER_TLS_CERT_PATH") || "/etc/feather/tls.cer
 # protocol: :ssl. The connection is TLS from the first byte, AUTH is
 # offered at once, and the listener takes its certificate from the same
 # tls_options below.
+#
+# log_level: :info  # Elixir logger level; also FEATHER_LOG_LEVEL (default :info)
 server =
   [
     name: "Feather MTA Server",

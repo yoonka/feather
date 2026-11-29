@@ -70,7 +70,23 @@ defmodule Feather.ConfigLoader do
     Logger.info("📄 Loading server config: #{path}")
 
     server_opts = eval_keyword!(path, "server")
+    apply_log_level!(server_opts[:log_level])
     Application.put_env(:feather, :smtp_server, server_opts)
+  end
+
+  @log_levels [:emergency, :alert, :critical, :error, :warning, :notice, :info, :debug]
+
+  # `log_level:` in server.exs sets the level of Elixir's logger (and with it
+  # gen_smtp's), overriding FEATHER_LOG_LEVEL (config/runtime.exs).
+  @doc false
+  def apply_log_level!(nil), do: :ok
+
+  def apply_log_level!(level) when level in @log_levels do
+    Elixir.Logger.configure(level: level)
+  end
+
+  def apply_log_level!(other) do
+    raise "Invalid log_level #{inspect(other)} in #{@server_file}: expected one of #{inspect(@log_levels)}"
   end
 
   defp load_pipeline_config! do
@@ -116,6 +132,20 @@ defmodule Feather.ConfigLoader do
   ## File watcher
 
   defp watch_dir!(dir) do
+    case watcher_unavailable() do
+      nil ->
+        start_watcher(dir)
+
+      reason ->
+        # Without a watcher, file_system itself logs an error and a warning on
+        # every start; hot reload is optional, so one line is enough.
+        Logger.info(
+          "Config hot reload is not available (#{reason}); restart Feather to apply changes to #{@pipeline_file}."
+        )
+    end
+  end
+
+  defp start_watcher(dir) do
     case FileSystem.start_link(
            dirs: [dir],
            name: :feather_config_watcher
@@ -129,6 +159,27 @@ defmodule Feather.ConfigLoader do
       _ ->
         Logger.warning("Failed to start config file watcher. Hot reloading will not be supported")
     end
+  end
+
+  @doc false
+  # file_system watches through inotifywait (inotify-tools) on Linux and the
+  # BSDs; FreeBSD has inotify(2) since 15.0, and sysutils/inotify-tools
+  # provides the command. Look it up the way file_system does: its
+  # environment variable, its config, then PATH.
+  def watcher_unavailable(os_type \\ :os.type()) do
+    case os_type do
+      {:unix, os} when os in [:linux, :freebsd, :dragonfly, :openbsd] ->
+        if inotifywait(), do: nil, else: "inotifywait not found, install inotify-tools"
+
+      _ ->
+        nil
+    end
+  end
+
+  defp inotifywait do
+    System.get_env("FILESYSTEM_FSINOTIFY_EXECUTABLE_FILE") ||
+      Application.get_env(:file_system, :fs_inotify)[:executable_file] ||
+      System.find_executable("inotifywait")
   end
 
   @impl true
