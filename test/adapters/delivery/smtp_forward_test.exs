@@ -128,4 +128,21 @@ defmodule FeatherAdapters.Delivery.SMTPForwardTest do
     assert_received {:received, ["ok@ok.test"], data}
     assert data =~ "\r\n.\r\n..two\r\nend"
   end
+
+  describe "the :tls option" do
+    test "defaults to :always" do
+      assert SMTPForward.init_session(server: "mx.test").opts[:tls] == :always
+    end
+
+    test "gen_smtp's values are passed as they are" do
+      for mode <- [:always, :if_available, :never] do
+        assert SMTPForward.init_session(server: "mx.test", tls: mode).opts[:tls] == mode
+      end
+    end
+
+    test ":optional, from the old documentation, means :if_available" do
+      assert SMTPForward.init_session(server: "mx.test", tls: :optional).opts[:tls] ==
+               :if_available
+    end
+  end
 end
