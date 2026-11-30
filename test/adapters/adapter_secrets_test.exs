@@ -76,7 +76,9 @@ defmodule FeatherAdapters.AdapterSecretsTest do
       state = SimpleAuth.init_session(users: %{"alice" => @password})
 
       assert {:ok, %{user: "alice"}, _} = SimpleAuth.auth({"alice", @password}, %{}, state)
-      assert {:halt, :invalid_credentials, _} = SimpleAuth.auth({"alice", "wrong"}, %{}, state)
+
+      assert {:halt, {:invalid_credentials, :password_mismatch}, _} =
+               SimpleAuth.auth({"alice", "wrong"}, %{}, state)
     end
 
     @tag :tmp_dir

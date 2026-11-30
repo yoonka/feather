@@ -81,6 +81,21 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
     * `:req_options` — (default `[]`) extra options for every `Req` request,
       e.g. timeouts or, in tests, an adapter.
 
+  ## Failure reasons
+
+  A rejected AUTH halts with one of the reasons below. The SMTP client only
+  ever sees `535 Authentication failed.`; `Feather.Session` logs the full
+  reason (with Zitadel's own response, when there is one) at `:warning`.
+
+    * `{:invalid_credentials, :user_not_found}` — no user matches the SASL name.
+    * `{:invalid_credentials, :unknown_user_type}` — user is neither human nor machine.
+    * `{:invalid_credentials, {status, body}}` — Zitadel refused the
+      password/PAT; `body` is Zitadel's error (e.g. `"Errors.User.Password.Invalid"`).
+    * `{:invalid_credentials, :no_session_token}` — session created without a token.
+    * `:mfa_required`, `:user_mismatch`, `:email_not_verified`, `:scope_missing`.
+    * `{:zitadel_failed, {status, body}}` / `{:zitadel_failed, exception}` —
+      Zitadel errored or was unreachable.
+
   ## MFA
 
   The SMTP wire has no place to put a TOTP/WebAuthN response, and Zitadel's
@@ -177,9 +192,8 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
 
       {:ok, meta, state}
     else
-      {:error, reason} ->
-        Logger.info("[ZitadelIdP] auth rejected: #{inspect(reason)} (user=#{inspect(sasl_user)})")
-        {:halt, reason, state}
+      # Feather.Session logs the reason with the user and peer address.
+      {:error, reason} -> {:halt, reason, state}
     end
   end
 
@@ -187,6 +201,7 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
   def format_reason(reason) when is_atom(reason) or is_tuple(reason) do
     case reason do
       :invalid_credentials -> "535 5.7.8 Authentication failed"
+      {:invalid_credentials, _detail} -> "535 5.7.8 Authentication failed"
       :mfa_required -> "535 5.7.8 Authentication failed (MFA enabled)"
       :scope_missing -> "535 5.7.8 Authentication failed"
       :email_not_verified -> "535 5.7.8 Authentication failed"
@@ -232,7 +247,7 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
         {:ok, uid, user_type(u), %{"user" => u}}
 
       {:ok, %Req.Response{status: 200}} ->
-        {:error, :invalid_credentials}
+        {:error, {:invalid_credentials, :user_not_found}}
 
       {:ok, %Req.Response{status: s, body: b}} ->
         {:error, {:zitadel_failed, {s, b}}}
@@ -267,8 +282,8 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
           check_second_factors(user_id, state)
         end
 
-      {:ok, %Req.Response{status: status}} when status in [400, 401, 403] ->
-        {:error, :invalid_credentials}
+      {:ok, %Req.Response{status: status, body: body}} when status in [400, 401, 403] ->
+        {:error, {:invalid_credentials, {status, body}}}
 
       {:ok, %Req.Response{status: status, body: body}} ->
         {:error, {:zitadel_failed, {status, body}}}
@@ -288,8 +303,8 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
         # username resolved to.
         {:error, :user_mismatch}
 
-      {:ok, %Req.Response{status: status}} when status in [401, 403] ->
-        {:error, :invalid_credentials}
+      {:ok, %Req.Response{status: status, body: body}} when status in [401, 403] ->
+        {:error, {:invalid_credentials, {status, body}}}
 
       {:ok, %Req.Response{status: s, body: b}} ->
         {:error, {:zitadel_failed, {s, b}}}
@@ -299,7 +314,8 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
     end
   end
 
-  defp verify_credential(:unknown, _, _, _), do: {:error, :invalid_credentials}
+  defp verify_credential(:unknown, _, _, _),
+    do: {:error, {:invalid_credentials, :unknown_user_type}}
 
   # The session served only to check the password. Its creator may delete
   # it; the session token is sent as well, which also suffices. A failure is
@@ -330,7 +346,7 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
   end
 
   defp ensure_no_pending_factors(%{"sessionToken" => token}) when is_binary(token), do: :ok
-  defp ensure_no_pending_factors(_), do: {:error, :invalid_credentials}
+  defp ensure_no_pending_factors(_), do: {:error, {:invalid_credentials, :no_session_token}}
 
   defp check_second_factors(_user_id, %{allow_mfa_users: true}), do: :ok
 
@@ -394,7 +410,8 @@ defmodule FeatherAdapters.Auth.ZitadelIdP do
     end
   end
 
-  defp check_email_verified(:unknown, _, _), do: {:error, :invalid_credentials}
+  defp check_email_verified(:unknown, _, _),
+    do: {:error, {:invalid_credentials, :unknown_user_type}}
 
   defp bearer(state), do: {:bearer, Feather.Secret.reveal(state.service_pat)}
 end

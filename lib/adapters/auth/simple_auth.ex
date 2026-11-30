@@ -75,7 +75,8 @@ defmodule FeatherAdapters.Auth.SimpleAuth do
   """
   @impl true
   @spec auth({String.t(), String.t()}, map(), state()) ::
-          {:ok, map(), state()} | {:halt, :invalid_credentials, state()}
+          {:ok, map(), state()}
+          | {:halt, {:invalid_credentials, :user_not_found | :password_mismatch}, state()}
   def auth({username, password}, meta, %{users: users} = state) do
     case users |> Feather.Secret.reveal() |> Map.fetch(username) do
       {:ok, ^password} ->
@@ -86,12 +87,16 @@ defmodule FeatherAdapters.Auth.SimpleAuth do
 
         {:ok, updated_meta, state}
 
-      _ ->
-        {:halt, :invalid_credentials, state}
+      {:ok, _other} ->
+        {:halt, {:invalid_credentials, :password_mismatch}, state}
+
+      :error ->
+        {:halt, {:invalid_credentials, :user_not_found}, state}
     end
   end
 
   @impl true
   def format_reason(:invalid_credentials), do: "535 Authentication failed"
+  def format_reason({:invalid_credentials, _cause}), do: "535 Authentication failed"
   def format_reason(reason), do: super(reason)
 end

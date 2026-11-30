@@ -103,7 +103,7 @@ defmodule FeatherAdapters.Auth.ZitadelIdPTest do
 
     test "a wrong password creates no session to delete" do
       routes(%{session: {400, %{"message" => "Errors.User.Password.Invalid"}}})
-      assert {:halt, :invalid_credentials, _} = login(state(), "wrong")
+      assert {:halt, {:invalid_credentials, {400, _}}, _} = login(state(), "wrong")
       refute_received {:zitadel, {:delete, _, _}}
     end
   end
