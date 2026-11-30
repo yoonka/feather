@@ -82,7 +82,10 @@ defmodule FeatherAdapters.Auth.EncryptedProvisionedPassword do
 
   ## Error Handling
 
-  - If decryption or verification fails, the adapter halts with:
+  - If decryption or verification fails, the adapter halts with
+    `{:invalid_credentials, cause}`, where `cause` is `:user_not_found`,
+    `:decryption_failed` or `:password_mismatch`. `Feather.Session` logs the
+    cause; the client sees:
 
         535 Authentication failed
 
@@ -127,9 +130,12 @@ defmodule FeatherAdapters.Auth.EncryptedProvisionedPassword do
 
   @impl true
   def auth({username, encrypted_blob}, meta, %{users: users, key: key} = state) do
-    with %{"hashed_password" => hash} <- users |> Feather.Secret.reveal() |> Map.get(username),
+    # Each failure keeps its cause in the halt reason, which Feather.Session
+    # logs; the client gets the same 535 in every case.
+    with {:user, %{"hashed_password" => hash}} <-
+           {:user, users |> Feather.Secret.reveal() |> Map.get(username)},
          {:ok, password} <- decrypt(encrypted_blob, Feather.Secret.reveal(key)),
-         true <- Bcrypt.verify_pass(password, hash) do
+         {:password, true} <- {:password, Bcrypt.verify_pass(password, hash)} do
       updated_meta =
         meta
         |> Map.put(:user, username)
@@ -137,12 +143,15 @@ defmodule FeatherAdapters.Auth.EncryptedProvisionedPassword do
 
       {:ok, updated_meta, state}
     else
-      _ -> {:halt, :invalid_credentials, state}
+      {:user, _} -> {:halt, {:invalid_credentials, :user_not_found}, state}
+      {:error, :decryption_failed} -> {:halt, {:invalid_credentials, :decryption_failed}, state}
+      {:password, _} -> {:halt, {:invalid_credentials, :password_mismatch}, state}
     end
   end
 
   @impl true
   def format_reason(:invalid_credentials), do: "535 Authentication failed"
+  def format_reason({:invalid_credentials, _cause}), do: "535 Authentication failed"
   def format_reason(reason), do: super(reason)
 
   # ─────────────────────────────
@@ -207,17 +216,19 @@ defmodule FeatherAdapters.Auth.EncryptedProvisionedPassword do
 
   defp decrypt(blob, key) do
     with {:ok, decoded} <- Base.decode64(blob),
-         {:ok, %{"iv" => iv64, "ciphertext" => ct64, "tag" => tag64}} <- Jason.decode(decoded) do
-      iv = Base.decode64!(iv64)
-      ct = Base.decode64!(ct64)
-      tag = Base.decode64!(tag64)
-
-      plaintext =
-        :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ct, "", tag, false)
-
+         {:ok, %{"iv" => iv64, "ciphertext" => ct64, "tag" => tag64}} <- Jason.decode(decoded),
+         {:ok, iv} <- Base.decode64(iv64),
+         {:ok, ct} <- Base.decode64(ct64),
+         {:ok, tag} <- Base.decode64(tag64),
+         # Returns :error when the tag does not match (wrong key or tampered blob).
+         plaintext when is_binary(plaintext) <-
+           :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ct, "", tag, false) do
       {:ok, plaintext}
     else
       _ -> {:error, :decryption_failed}
     end
+  rescue
+    # Wrong IV/tag length, or non-string fields in the JSON.
+    _ in [ArgumentError, ErlangError, Protocol.UndefinedError] -> {:error, :decryption_failed}
   end
 end
