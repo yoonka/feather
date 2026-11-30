@@ -36,7 +36,7 @@ This allows FeatherMail to act as:
 |--------|-------------|-----------|---------|
 | `:server` | Target SMTP server hostname or IP | ✅ | — |
 | `:port` | SMTP port to connect to | Optional | `25` |
-| `:tls` | TLS mode (`:always`, `:optional`, `:never`) | Optional | `:always` |
+| `:tls` | STARTTLS mode: `:always` (required), `:if_available` (opportunistic) or `:never`. `:optional` is read as `:if_available` | Optional | `:always` |
 | `:tls_options` | TLS options (passed to `:gen_smtp`) | Optional | Verified peer with system CAs |
 | `:username` | SMTP AUTH username (if needed) | Optional | — |
 | `:password` | SMTP AUTH password (if needed) | Optional | — |

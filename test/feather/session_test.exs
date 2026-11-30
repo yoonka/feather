@@ -133,6 +133,89 @@ defmodule Feather.SessionTest do
     end
   end
 
+  defmodule PasswordAuth do
+    def auth(_credentials, meta, state), do: {:ok, meta, state}
+  end
+
+  defp ehlo_keywords(state) do
+    {:ok, exts, state} = Session.handle_EHLO("client.test", [], state)
+    {Enum.map(exts, fn {k, _} -> to_string(k) end), state}
+  end
+
+  defp auth_state(overrides) do
+    new_state(Map.merge(%{pipeline: [{PasswordAuth, %{}}]}, overrides))
+  end
+
+  describe "TLS and AUTH (RFC 3207, RFC 4954)" do
+    test "tls: :if_available offers STARTTLS, and AUTH only after it" do
+      {keywords, state} = ehlo_keywords(auth_state(%{opts: %{tls: :if_available}}))
+      assert "STARTTLS" in keywords
+      refute "AUTH" in keywords
+      # opportunistic: mail in clear text is still accepted (port 25)
+      assert {:ok, _} = Session.handle_MAIL("sender@client.test", state)
+
+      {keywords, _state} = ehlo_keywords(Session.handle_STARTTLS(state))
+      assert "AUTH" in keywords
+      refute "STARTTLS" in keywords
+    end
+
+    test "tls: :always on a clear text connection offers STARTTLS, not AUTH" do
+      {keywords, _state} = ehlo_keywords(auth_state(%{opts: %{tls: :always}}))
+      assert "STARTTLS" in keywords
+      refute "AUTH" in keywords
+    end
+
+    test "tls: :always refuses MAIL until STARTTLS" do
+      {_keywords, state} = ehlo_keywords(auth_state(%{opts: %{tls: :always}}))
+
+      assert {:error, "530 5.7.0 Must issue a STARTTLS command first", state} =
+               Session.handle_MAIL("sender@client.test", state)
+
+      {keywords, state} = ehlo_keywords(Session.handle_STARTTLS(state))
+      assert "AUTH" in keywords
+      assert {:ok, %{mail_from?: true}} = Session.handle_MAIL("sender@client.test", state)
+    end
+
+    test "without the :tls option neither STARTTLS nor AUTH is offered" do
+      for opts <- [%{}, %{tls: :never}] do
+        {keywords, _state} = ehlo_keywords(auth_state(%{opts: opts}))
+        refute "STARTTLS" in keywords
+        refute "AUTH" in keywords
+      end
+    end
+
+    test "a protocol: :ssl listener is encrypted from the start" do
+      previous = Application.get_env(:feather, :smtp_server)
+
+      Application.put_env(:feather, :smtp_server,
+        name: "Feather Test",
+        protocol: :ssl,
+        sessionoptions: [tls: :always]
+      )
+
+      on_exit(fn ->
+        if previous do
+          Application.put_env(:feather, :smtp_server, previous)
+        else
+          Application.delete_env(:feather, :smtp_server)
+        end
+      end)
+
+      {:ok, _banner, state} = Session.init("mta.test", 1, {127, 0, 0, 1}, [])
+      assert state.tls_active
+
+      {keywords, state} = ehlo_keywords(%{state | pipeline: [{PasswordAuth, %{}}]})
+      assert "AUTH" in keywords
+      refute "STARTTLS" in keywords
+      assert {:ok, _} = Session.handle_MAIL("sender@client.test", state)
+    end
+
+    test "a protocol: :tcp listener starts in clear text" do
+      {:ok, _banner, state} = init_session(tls: :always)
+      refute state.tls_active
+    end
+  end
+
   defmodule CaptureData do
     def data(raw, meta, %{pid: pid} = state) do
       send(pid, {:data, raw, meta})

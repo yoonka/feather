@@ -4,9 +4,10 @@ defmodule Feather.Session do
 
   @impl true
   def init(hostname, session_count, ip, opts) do
-    name = Application.get_env(:feather, :smtp_server)[:name]
+    server = Application.get_env(:feather, :smtp_server)
+    name = server[:name]
     banner = ["#{hostname} #{name} ready #{session_count}"]
-    options = Application.get_env(:feather, :smtp_server)[:sessionoptions]
+    options = server[:sessionoptions]
 
     pipeline =
       Feather.PipelineManager.get_pipeline()
@@ -26,7 +27,10 @@ defmodule Feather.Session do
       mail_from?: false,
       # Recorded for the Received: trace header (RFC 5321 §4.4, RFC 3848).
       esmtp?: false,
-      authenticated?: false
+      authenticated?: false,
+      # A listener with protocol: :ssl (implicit TLS, port 465) is encrypted
+      # from the first byte; on protocol: :tcp, only STARTTLS makes it so.
+      tls_active: server[:protocol] == :ssl
     }
 
     schedule_session_deadline(options)
@@ -49,13 +53,14 @@ defmodule Feather.Session do
       {~c"ENHANCEDSTATUSCODES", true}
     ]
 
-    # Only advertise AUTH when connection is secure:
-    # - After STARTTLS has been negotiated (tls_active? = true)
-    # - OR when using implicit TLS (tls_mode = :always)
+    # Only advertise AUTH on an encrypted connection: after STARTTLS, or from
+    # the start on an implicit TLS listener (protocol: :ssl, see init/4). The
+    # :tls option never stands in for an encrypted socket: on protocol: :tcp,
+    # tls: :always used to offer AUTH in clear text.
     # Advertised mechanisms are derived from the pipeline: surfaced when an
     # adapter implements auth/3.
     smtp_extensions =
-      if tls_active? or tls_mode == :always do
+      if tls_active? do
         case auth_mechanisms(state) do
           "" -> smtp_extensions
           mechs -> [{~c"AUTH", String.to_charlist(mechs)} | smtp_extensions]
@@ -64,11 +69,12 @@ defmodule Feather.Session do
         smtp_extensions
       end
 
-    # Only advertise STARTTLS when:
-    # - TLS is available (tls_mode = :if_available)
-    # - AND TLS is not yet active (tls_active? = false)
+    # Advertise STARTTLS while the connection is in clear text and the :tls
+    # option allows it: :if_available (opportunistic, e.g. port 25) or
+    # :always (required, e.g. port 587; MAIL is refused until then, see
+    # handle_MAIL/2).
     smtp_extensions =
-      if tls_mode == :if_available and not tls_active? do
+      if tls_mode in [:if_available, :always] and not tls_active? do
         [{~c"STARTTLS", true} | smtp_extensions]
       else
         smtp_extensions
@@ -124,10 +130,22 @@ defmodule Feather.Session do
 
   @impl true
   def handle_MAIL(from, state) do
-    case step(:mail, from, state) do
-      {:ok, new_state} -> {:ok, %{new_state | mail_from?: true}}
-      {:error, _reply, _state} = err -> err
+    if starttls_required?(state) do
+      # RFC 3207 §4: a server that requires TLS answers 530 until the client
+      # has issued STARTTLS. RCPT and DATA need an accepted MAIL first, so
+      # this covers the whole transaction.
+      {:error, "530 5.7.0 Must issue a STARTTLS command first", state}
+    else
+      case step(:mail, from, state) do
+        {:ok, new_state} -> {:ok, %{new_state | mail_from?: true}}
+        {:error, _reply, _state} = err -> err
+      end
     end
+  end
+
+  # tls: :always on a connection that is still in clear text.
+  defp starttls_required?(state) do
+    (state.opts || %{})[:tls] == :always and not Map.get(state, :tls_active, false)
   end
 
   @impl :gen_smtp_server_session

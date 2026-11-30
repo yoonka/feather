@@ -12,10 +12,16 @@ defmodule FeatherAdapters.Delivery.SMTPForward do
 
     - `:server` (**required**) — the hostname or IP address of the target SMTP server.
     - `:port` (optional, default: `25`) — port number to connect to.
-    - `:tls` (optional, default: `:always`) — TLS mode.
-      - `:always` — always use TLS (default).
-      - `:optional` — attempt to upgrade to TLS if the server supports it.
+    - `:tls` (optional, default: `:always`) — STARTTLS mode, passed to
+      `:gen_smtp_client`.
+      - `:always` — STARTTLS is required; delivery fails if the server does
+        not offer it or the handshake fails (default).
+      - `:if_available` — STARTTLS when the server offers it, otherwise clear
+        text.
       - `:never` — disable TLS entirely (not recommended).
+
+      `:optional`, which earlier versions of this documentation named, is
+      taken as `:if_available` (gen_smtp itself would read it as "no TLS").
     - `:tls_options` (optional) — a list of options passed to `:gen_smtp`'s TLS configuration.
       Default includes:
         - `verify: :verify_peer`
@@ -72,12 +78,18 @@ defmodule FeatherAdapters.Delivery.SMTPForward do
       opts:
         opts
         |> Keyword.put_new(:port, 25)
-        |> Keyword.put_new(:tls, :always)
+        |> Keyword.update(:tls, :always, &client_tls_mode/1)
         |> Keyword.put_new_lazy(:tls_options, fn ->
           [verify: :verify_peer, cacerts: :public_key.cacerts_get()]
         end)
     }
   end
+
+  # gen_smtp_client knows :always, :if_available and :never, and any other
+  # value means no TLS at all. :optional was documented here before, so a
+  # config that follows the old documentation keeps its opportunistic TLS.
+  defp client_tls_mode(:optional), do: :if_available
+  defp client_tls_mode(mode), do: mode
 
   @impl true
   def deliver(raw, %{from: from, to: rcpts} = meta, %{opts: opts} = state) do
