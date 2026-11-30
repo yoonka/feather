@@ -170,18 +170,41 @@ defmodule FeatherAdapters.AdapterSecretsTest do
       port = free_port()
       name = :"adapter_secrets_test_#{port}"
 
+      # Feather.Session offers AUTH only on an encrypted connection, so the
+      # listener is implicit TLS, with a throwaway certificate.
+      %{server_config: server_config} =
+        :public_key.pkix_test_data(%{
+          server_chain: %{
+            root: [key: {:rsa, 2048, 65_537}],
+            peer: [key: {:rsa, 2048, 65_537}]
+          },
+          client_chain: %{
+            root: [key: {:rsa, 2048, 65_537}],
+            peer: [key: {:rsa, 2048, 65_537}]
+          }
+        })
+
       options = [
         name: "Feather Secrets Test",
         port: port,
         address: {127, 0, 0, 1},
         domain: "mta.test",
-        # tls: :always only makes Feather.Session advertise AUTH; the
-        # listener itself is plain TCP.
-        sessionoptions: [tls: :always, callbackoptions: []]
+        protocol: :ssl,
+        sessionoptions: [
+          tls: :always,
+          tls_options: Keyword.take(server_config, [:cert, :key]),
+          callbackoptions: []
+        ]
       ]
 
       Application.put_env(:feather, :smtp_server, options)
-      {:ok, _} = :gen_smtp_server.start(name, Feather.Session, options)
+
+      {:ok, _} =
+        :gen_smtp_server.start(
+          name,
+          Feather.Session,
+          Feather.FeatherMailServer.listener_options(options)
+        )
 
       on_exit(fn ->
         :gen_smtp_server.stop(name)
@@ -199,12 +222,15 @@ defmodule FeatherAdapters.AdapterSecretsTest do
       # response, and the crash report prints the session state in full.
       log =
         capture_log(fn ->
-          {:ok, sock} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
-          {:ok, _banner} = :gen_tcp.recv(sock, 0, 2_000)
-          :ok = :gen_tcp.send(sock, "EHLO client.test\r\n")
-          {:ok, _ehlo} = :gen_tcp.recv(sock, 0, 2_000)
-          :ok = :gen_tcp.send(sock, "AUTH PLAIN !!!\r\n")
-          assert {:error, :closed} = :gen_tcp.recv(sock, 0, 2_000)
+          {:ok, sock} =
+            :ssl.connect(~c"127.0.0.1", port, [:binary, active: false, verify: :verify_none])
+
+          {:ok, _banner} = :ssl.recv(sock, 0, 2_000)
+          :ok = :ssl.send(sock, "EHLO client.test\r\n")
+          {:ok, ehlo} = :ssl.recv(sock, 0, 2_000)
+          assert ehlo =~ "AUTH PLAIN"
+          :ok = :ssl.send(sock, "AUTH PLAIN !!!\r\n")
+          assert {:error, :closed} = :ssl.recv(sock, 0, 2_000)
           # Crash reports are written asynchronously.
           Process.sleep(300)
         end)
