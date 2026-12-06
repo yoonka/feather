@@ -17,6 +17,7 @@ defmodule FeatherAdapters.AdapterSecretsTest do
 
   @pat "pat-must-not-be-printed"
   @password "password-must-not-be-printed"
+  @client_password "client-password-must-not-be-printed"
   @secret_key String.duplicate("secret-key-must-not-be-printed-", 2)
   @passphrase "passphrase-must-not-be-printed"
 
@@ -155,12 +156,20 @@ defmodule FeatherAdapters.AdapterSecretsTest do
     end
   end
 
+  # An adapter that raises on AUTH, which crashes the session.
+  defmodule CrashingAuth do
+    @moduledoc false
+    def init_session(_opts), do: %{}
+    def auth(_credentials, _meta, _state), do: raise("adapter crashed")
+  end
+
   describe "a session crash report" do
     setup do
       start_supervised!({Task.Supervisor, name: Feather.DeliverySupervisor})
       start_supervised!(Feather.PipelineManager)
 
       Feather.PipelineManager.update_pipeline([
+        {CrashingAuth, []},
         {ZitadelIdP, @zitadel},
         {SimpleAuth, users: %{"alice" => @password}},
         {SMTPForward, server: "relay.test", username: "u", password: @password}
@@ -218,8 +227,11 @@ defmodule FeatherAdapters.AdapterSecretsTest do
     end
 
     test "prints no adapter secret", %{port: port} do
-      # gen_smtp 1.3.0 crashes the session on an undecodable AUTH PLAIN
-      # response, and the crash report prints the session state in full.
+      # The adapter crashes the session during AUTH. The crash report prints
+      # the session state in full; gen_smtp leaves the client's credentials
+      # out of its stop reason and last message.
+      response = Base.encode64(<<0, "alice", 0, @client_password::binary>>)
+
       log =
         capture_log(fn ->
           {:ok, sock} =
@@ -229,15 +241,18 @@ defmodule FeatherAdapters.AdapterSecretsTest do
           :ok = :ssl.send(sock, "EHLO client.test\r\n")
           {:ok, ehlo} = :ssl.recv(sock, 0, 2_000)
           assert ehlo =~ "AUTH PLAIN"
-          :ok = :ssl.send(sock, "AUTH PLAIN !!!\r\n")
+          :ok = :ssl.send(sock, "AUTH PLAIN #{response}\r\n")
           assert {:error, :closed} = :ssl.recv(sock, 0, 2_000)
           # Crash reports are written asynchronously.
           Process.sleep(300)
         end)
 
       assert log =~ "State:"
+      assert log =~ "RuntimeError"
       refute log =~ @pat
       refute log =~ @password
+      refute log =~ @client_password
+      refute log =~ response
     end
   end
 

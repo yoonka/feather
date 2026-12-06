@@ -167,7 +167,7 @@ defmodule FeatherMail.MixProject do
       {:jason, "~> 1.4.4"},
       {:bcrypt_elixir, "~> 3.3.0"},
       {:briefly, "~> 0.5.0"},
-      {:gen_smtp, "~> 1.3"},
+      {:gen_smtp, "1.3.1-1", hex: :gen_smtp_patched},
       {:iconv, "~> 1.0"},
       {:req, "~> 0.5"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false, warn_if_outdated: true},
