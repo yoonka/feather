@@ -117,16 +117,40 @@ defmodule Feather.Session do
 
   @impl true
   def handle_AUTH(_type, username, password, state) do
-    case step(:auth, {username, password}, state) do
+    case run_step(:auth, {username, password}, state) do
       {:ok, new_state} ->
         notify_auth_result(:ok, {username, password}, new_state)
         {:ok, Map.put(new_state, :authenticated?, true)}
 
-      {:error, _reply, new_state} = result ->
+      {:halt, mod, reason, new_state} ->
+        reply = format_reason({mod, reason})
+        log_auth_failure(username, mod, reason, reply, new_state)
         notify_auth_result(:error, {username, password}, new_state)
-        result
+        {:error, reply, new_state}
     end
   end
+
+  # The SMTP session answers every rejected AUTH with a fixed "535
+  # Authentication failed." whatever the adapter returned, so the adapter's
+  # reason is recorded here: it is the only place the cause of a failed login
+  # is kept. Logged for every adapter that halts the auth phase (credential
+  # checks, rate limiters, …). The password is never part of the line.
+  defp log_auth_failure(username, mod, reason, reply, state) do
+    Logger.warning(
+      "[AUTH] Authentication failed: user=#{inspect(username)} " <>
+        "ip=#{format_ip(state.meta[:ip])} adapter=#{inspect(mod)} " <>
+        "reason=#{inspect(reason, limit: 50, printable_limit: 1024)} reply=#{inspect(reply)}"
+    )
+  end
+
+  defp format_ip(ip) when is_tuple(ip) do
+    case :inet.ntoa(ip) do
+      {:error, _} -> inspect(ip)
+      addr -> to_string(addr)
+    end
+  end
+
+  defp format_ip(ip), do: inspect(ip)
 
   @impl true
   def handle_MAIL(from, state) do
