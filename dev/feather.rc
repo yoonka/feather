@@ -15,6 +15,20 @@
 #   feather_group="wheel"                  # Group to run as
 #   feather_config="/usr/local/etc/feather" # Config directory
 #   feather_log="/var/log/feather"         # Log directory
+#   feather_distribution="none"            # Erlang distribution: none, sname or name
+#   feather_node="feather@localhost"       # Node name when distribution is on
+#
+# feather is a single node and doesn't use Erlang distribution, so it runs
+# without it by default. With sname or name, epmd (port 4369) and the BEAM's
+# distribution port listen on every address, and anyone who has the release
+# cookie (releases/COOKIE, also on the BEAM's command line, which ps shows)
+# can run code as feather_user. The release's remote, rpc and pid commands
+# need it.
+#
+# stop sends SIGTERM, on which the BEAM shuts down cleanly, and stop and
+# status find the BEAM through daemon(8)'s pidfile. Neither needs the
+# distribution, so they also work on a version an upgrade has just replaced
+# (each build has its own cookie).
 
 . /etc/rc.subr
 
@@ -29,12 +43,15 @@ load_rc_config $name
 : ${feather_group:="wheel"}
 : ${feather_config:="/usr/local/etc/feather"}
 : ${feather_log:="/var/log/feather"}
+: ${feather_distribution:="none"}
+: ${feather_node:="feather@localhost"}
 
 pidfile="/var/run/${name}.pid"
 feather_bin="${feather_dir}/bin/feather"
 
 export LANG="en_US.UTF-8"
-export RELEASE_NODE="feather@localhost"
+export RELEASE_DISTRIBUTION="${feather_distribution}"
+export RELEASE_NODE="${feather_node}"
 export FEATHER_CONFIG_FOLDER="${feather_config}"
 export RELEASE_TMP="${feather_dir}/tmp"
 
@@ -56,8 +73,9 @@ feather_start()
     # Use daemon(8) to fork the BEAM into the background, write its PID to
     # ${pidfile}, redirect stdio to console.log, and (if feather_user != root)
     # drop privileges. We invoke `feather start` (not `feather daemon`) so the
-    # BEAM stays attached to daemon(8) as a normal child — `feather stop`
-    # signals it cleanly and daemon(8) removes the pidfile on exit.
+    # BEAM stays attached to daemon(8) as a normal child: the child execs into
+    # beam.smp, so the pidfile names the BEAM, and daemon(8) removes it when
+    # the BEAM exits.
     /usr/sbin/daemon \
         -f \
         -p "${pidfile}" \
@@ -66,21 +84,24 @@ feather_start()
         env HOME="${feather_dir}" \
             PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" \
             LANG="${LANG}" \
+            RELEASE_DISTRIBUTION="${RELEASE_DISTRIBUTION}" \
             RELEASE_NODE="${RELEASE_NODE}" \
             FEATHER_CONFIG_FOLDER="${FEATHER_CONFIG_FOLDER}" \
             RELEASE_TMP="${RELEASE_TMP}" \
             "${feather_bin}" start
 
-    # Wait for the node to register with epmd. BEAM cold-start can take a few
-    # seconds, so poll instead of using a fixed sleep.
+    # Wait until the BEAM listens. BEAM cold-start can take a few seconds, so
+    # poll instead of using a fixed sleep.
     _i=0
     while [ $_i -lt 30 ]; do
-        if feather_running; then
+        sleep 1
+        _i=$((_i + 1))
+        if _pid=$(feather_pid) && feather_listening "${_pid}"; then
             echo "${name} started."
             return 0
         fi
-        sleep 1
-        _i=$((_i + 1))
+        # daemon(8) exits, and removes the pidfile, when the BEAM does.
+        [ $_i -ge 3 ] && [ ! -e "${pidfile}" ] && break
     done
 
     echo "${name} failed to start. Last lines from console log:"
@@ -90,39 +111,30 @@ feather_start()
 
 feather_stop()
 {
-    if ! feather_running; then
+    # No pidfile to clean up: daemon(8) removes it when the BEAM exits.
+    if ! _pid=$(feather_pid); then
         echo "${name} is not running."
-        rm -f "${pidfile}"
         return 0
     fi
 
     echo "Stopping ${name}."
-    # Graceful shutdown via the release's own RPC. daemon(8) sees the BEAM
-    # exit and tears down on its own.
-    HOME="${feather_dir}" "${feather_bin}" stop 2>/dev/null || true
-
+    kill -TERM "${_pid}"
     _i=0
-    while [ $_i -lt 20 ]; do
-        if ! feather_running; then
-            rm -f "${pidfile}"
-            echo "${name} stopped."
-            return 0
+    while kill -0 "${_pid}" 2>/dev/null; do
+        if [ $_i -ge 30 ]; then
+            echo "${name} did not stop within 30s; sending KILL to pid ${_pid}."
+            kill -KILL "${_pid}" 2>/dev/null
+            break
         fi
         sleep 1
         _i=$((_i + 1))
     done
-
-    # RPC didn't take it down — fall back to SIGTERM on the tracked pid.
-    echo "${name} did not stop within 20s; sending TERM to pid $(cat "${pidfile}" 2>/dev/null)."
-    [ -f "${pidfile}" ] && kill -TERM "$(cat "${pidfile}")" 2>/dev/null
-    sleep 2
-    rm -f "${pidfile}"
+    echo "${name} stopped."
 }
 
 feather_status()
 {
-    if feather_running; then
-        _pid=$(feather_pid)
+    if _pid=$(feather_pid); then
         echo "${name} is running (pid ${_pid})."
     else
         echo "${name} is not running."
@@ -132,12 +144,24 @@ feather_status()
 
 feather_running()
 {
-    HOME="${feather_dir}" "${feather_bin}" pid > /dev/null 2>&1
+    feather_pid > /dev/null
 }
 
+# Prints the pid of the running BEAM. Not read(1): daemon(8) writes the pid
+# without a newline, and read then fails although it got the pid.
 feather_pid()
 {
-    HOME="${feather_dir}" "${feather_bin}" pid 2>/dev/null
+    _p=$(cat "${pidfile}" 2>/dev/null) || return 1
+    [ "$(ps -o comm= -p "${_p}" 2>/dev/null)" = "beam.smp" ] || return 1
+    echo "${_p}"
+}
+
+# Whether the BEAM with pid $1 listens on a TCP port: feather is up. Without
+# the distribution, its only listening sockets are feather's own.
+feather_listening()
+{
+    sockstat -l -P tcp 2>/dev/null |
+        awk -v pid="$1" '$3 == pid { found = 1 } END { exit !found }'
 }
 
 run_rc_command "$1"

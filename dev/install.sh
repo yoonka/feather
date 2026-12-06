@@ -114,10 +114,16 @@ do_install() {
   # fail with "Text file busy" on epmd / beam.smp from a previous install.
   if [ -x "${INSTALL_DIR}/bin/feather" ]; then
     info "Stopping running feather (if any)"
-    su -m "$FEATHER_USER" -c "${INSTALL_DIR}/bin/feather stop" >/dev/null 2>&1 || true
-    # `feather stop` shuts down the node but leaves epmd running -- it is a
-    # daemon that deliberately outlives every node it registered -- so it keeps
-    # erts-*/bin/epmd open and the copy below fails with "Text file busy".
+    # The service stops the BEAM with SIGTERM; `feather stop` would need the
+    # Erlang distribution, which the service files leave off.
+    case "$UNAME" in
+      FreeBSD) service feather onestop >/dev/null 2>&1 || true ;;
+      Linux)   systemctl stop feather >/dev/null 2>&1 || true ;;
+    esac
+    # An epmd that an earlier version started with the distribution on
+    # outlives its node -- it is a daemon that deliberately outlives every
+    # node it registered -- and keeps erts-*/bin/epmd open, so the copy below
+    # would fail with "Text file busy"; so would a BEAM started by hand.
     # Match by install path, unanchored: inside a jail the kernel reports these
     # argv values with a prefix ("/_/usr/local/feather/erts-.../bin/epmd"), so
     # an anchored pattern matches nothing and leaves epmd alive.

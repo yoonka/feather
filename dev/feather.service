@@ -9,12 +9,18 @@ User=root
 Group=root
 WorkingDirectory=/opt/feather
 ExecStart=/opt/feather/bin/feather start
-ExecStop=/opt/feather/bin/feather stop
+# No ExecStop: systemd stops the service with SIGTERM, on which the BEAM
+# shuts down cleanly. `feather stop` would need the Erlang distribution.
 Restart=on-failure
 RestartSec=5
 
 Environment=LANG=en_US.UTF-8
 Environment=HOME=/opt/feather
+# feather is a single node and doesn't use Erlang distribution. With it on
+# (sname or name), epmd (port 4369) and the BEAM's distribution port listen on
+# every address, and anyone who has the release cookie can run code as the
+# service's user. The release's remote, rpc and pid commands need it.
+Environment=RELEASE_DISTRIBUTION=none
 Environment=RELEASE_NODE=feather@localhost
 Environment=RELEASE_TMP=/opt/feather/tmp
 Environment=FEATHER_CONFIG_FOLDER=/etc/feather
