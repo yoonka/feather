@@ -2,14 +2,12 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
   @moduledoc """
   DMARC enforcement adapter.
 
-  Unlike the other spam filters in this directory, this adapter does
-  **not** shell out to an external verifier. Instead it composes the
-  verdicts already produced by `FeatherAdapters.SpamFilters.SPF` and
-  `FeatherAdapters.SpamFilters.DKIM` with a DNS lookup of the policy
+  Composes the SPF verdict from `FeatherAdapters.SpamFilters.SPF` and
+  its own DKIM check (`Feather.DKIM`) with a DNS lookup of the policy
   record at `_dmarc.<from-domain>`.
 
-  **Pipeline ordering matters.** Place this adapter *after* SPF and DKIM
-  so their verdicts are recorded in `meta[:spam]` before DMARC runs.
+  **Pipeline ordering matters.** Place this adapter *after* SPF so its
+  verdict is recorded in `meta[:spam]` before DMARC runs.
 
   Acts on the `DATA` phase (needs the `From:` header to determine the
   organisational domain).
@@ -24,11 +22,12 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
       tightening lax senders.
     * `:scores` — map of policy → score used in the verdict.
       Default: `%{none: 0.0, quarantine: 6.0, reject: 10.0}`.
-    * `:timeout` — DNS lookup timeout in ms. Default: `3_000`.
+    * `:timeout` — DNS lookup timeout in ms, for the policy record and
+      DKIM keys. Default: `3_000`.
     * `:on_spam` — action policy
       (see `FeatherAdapters.SpamFilters.Action`). Default: `:reject`.
-    * `:on_defer` — action policy when DNS lookups error.
-      Default: `:pass`.
+    * `:on_defer` — action policy when the lookup of the policy record
+      errors. Default: `:pass`.
 
   ## Verdict mapping
 
@@ -43,6 +42,11 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
     * Both unaligned/fail, policy `p=none` → `{:ham, score, [:dmarc_fail, :p_none]}`.
     * Both unaligned/fail, policy `p=quarantine` → `{:spam, score, …}`.
     * Both unaligned/fail, policy `p=reject` → `{:spam, score, …}`.
+    * As the last two, but the DKIM key of an aligned signature could not
+      be looked up, or SPF had a temporary error for an aligned domain → `{:defer, score, [:dmarc_temperror, …]}`: as
+      `:on_spam` says, but a rejection is temporary (451), since the
+      check may pass on the next try. `:on_defer` does not apply:
+      with `:pass`, a forger could pick a subdomain whose DNS is broken.
     * `pct=` is honoured probabilistically.
 
   ## Alignment
@@ -50,16 +54,16 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
   Alignment compares the `From:` header domain to:
 
     * SPF: the envelope-from domain (RFC 7489 §3.1.1).
-    * DKIM: the `d=` parameter of any passing signature.
+    * DKIM: the `d=` of any passing signature (RFC 7489 §3.1.1).
 
-  ### Limitation
+  A signature by some other domain never aligns, however valid: a
+  sender who signs with their own domain cannot pass DMARC for a `From:`
+  domain they do not control.
 
-  `opendkim-testmsg` (used by `FeatherAdapters.SpamFilters.DKIM`) does
-  not surface per-signature `d=` values. When DKIM produced a pass
-  verdict we currently treat that as **relaxed alignment with the From
-  domain** — pragmatic but not strict RFC 7489 conformance. For strict
-  alignment, pair this adapter with `FeatherAdapters.SpamFilters.Rspamd`
-  whose verdict tags include the signing domains.
+  The DKIM signatures are verified here (only when SPF did not already
+  align), because the verdict of `FeatherAdapters.SpamFilters.DKIM`
+  carries no signing domains. Only those whose `d=` would align are.
+  Key lookups are cached, so running both costs little.
 
   ## ASPF / ADKIM modes
 
@@ -83,23 +87,32 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
       mode: Keyword.get(opts, :mode, :enforce),
       policy_override: Keyword.get(opts, :policy_override),
       scores: Map.merge(@default_scores, Keyword.get(opts, :scores, %{})),
-      timeout: Keyword.get(opts, :timeout, @default_timeout)
+      timeout: Keyword.get(opts, :timeout, @default_timeout),
+      lookup: Keyword.get(opts, :lookup, &lookup_dmarc/2),
+      dkim_opts:
+        [timeout: Keyword.get(opts, :timeout, @default_timeout)] ++
+          Keyword.take(opts, [:resolver, :now])
     }
   end
 
   @impl true
   def classify_data(rfc822, meta, state) do
     with {:ok, from_domain} <- DMARC.from_domain(rfc822),
-         {:ok, record} <- lookup_dmarc(from_domain, state.timeout) do
+         {:ok, record} <- state.lookup.(from_domain, state.timeout) do
       policy = parse_record(record)
-      policy = if state.policy_override, do: Map.put(policy, :p, state.policy_override), else: policy
 
-      spf_aligned? = spf_aligned?(meta, from_domain, policy.aspf)
-      dkim_aligned? = dkim_aligned?(meta, from_domain, policy.adkim)
+      policy =
+        if state.policy_override, do: Map.put(policy, :p, state.policy_override), else: policy
+
+      # DKIM is verified only when SPF does not already align.
+      alignment =
+        with spf when spf != :pass <- spf_alignment(meta, from_domain, policy.aspf),
+             :fail <- dkim_alignment(rfc822, from_domain, policy.adkim, state.dkim_opts),
+             do: spf
 
       verdict =
         cond do
-          spf_aligned? or dkim_aligned? ->
+          alignment == :pass ->
             {:ham, 0.0, [:dmarc_pass]}
 
           state.mode == :report_only ->
@@ -111,12 +124,14 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
              [:dmarc_fail, policy_tag(policy.p), :pct_skipped]}
 
           policy.p == :none ->
-            {:ham, Map.get(state.scores, :none, 0.0),
-             [:dmarc_fail, :p_none]}
+            {:ham, Map.get(state.scores, :none, 0.0), [:dmarc_fail, :p_none]}
+
+          policy.p in [:quarantine, :reject] and alignment == :temperror ->
+            {:defer, Map.get(state.scores, policy.p, 0.0),
+             [:dmarc_temperror, policy_tag(policy.p)]}
 
           policy.p in [:quarantine, :reject] ->
-            {:spam, Map.get(state.scores, policy.p, 0.0),
-             [:dmarc_fail, policy_tag(policy.p)]}
+            {:spam, Map.get(state.scores, policy.p, 0.0), [:dmarc_fail, policy_tag(policy.p)]}
 
           true ->
             {:ham, 0.0, [:dmarc_fail]}
@@ -124,13 +139,18 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
 
       {verdict, state}
     else
-      {:error, :no_from} -> {:skip, state}
+      {:error, :no_from} ->
+        {:skip, state}
 
       {:error, reason} when reason in [:multiple_from, :bad_from] ->
         {malformed_from(reason, state), state}
 
-      {:error, :no_dmarc} -> {:skip, state}
-      {:error, :nxdomain} -> {:skip, state}
+      {:error, :no_dmarc} ->
+        {:skip, state}
+
+      {:error, :nxdomain} ->
+        {:skip, state}
+
       {:error, reason} ->
         Logger.debug("DMARC: lookup error #{inspect(reason)}")
         {:defer, state}
@@ -195,6 +215,7 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
 
   defp parse_pct(nil), do: 100
   defp parse_pct(""), do: 100
+
   defp parse_pct(s) do
     case Integer.parse(s) do
       {n, _} when n >= 0 and n <= 100 -> n
@@ -214,49 +235,36 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
   # ---- Alignment checks ----------------------------------------------------
 
   @doc false
-  def spf_aligned?(meta, from_domain, mode) do
-    spf = get_in(meta, [:spam, FeatherAdapters.SpamFilters.SPF])
-    envelope_from = meta[:from]
+  # Public for tests.
+  @spec spf_alignment(map(), String.t(), :strict | :relaxed) :: :pass | :temperror | :fail
+  def spf_alignment(meta, from_domain, mode) do
+    result =
+      case get_in(meta, [:spam, FeatherAdapters.SpamFilters.SPF]) do
+        %{verdict: :defer} -> :temperror
+        %{tags: tags} -> if :pass in tags, do: :pass, else: :fail
+        nil -> :fail
+      end
+
+    with true <- result != :fail,
+         from when is_binary(from) <- meta[:from],
+         [_, domain] when domain != "" <- String.split(from, "@"),
+         true <- DMARC.aligned?(domain, from_domain, mode) do
+      result
+    else
+      _ -> :fail
+    end
+  end
+
+  # Checks only the signatures that would align. Others cannot change the
+  # outcome, and must not use up the time for the lookups.
+  defp dkim_alignment(rfc822, from_domain, mode, opts) do
+    opts = [only_domains: &DMARC.aligned?(&1, from_domain, mode)] ++ opts
+    results = rfc822 |> Feather.DKIM.verify(opts) |> Enum.map(& &1.result)
 
     cond do
-      is_nil(spf) -> false
-      :pass not in (spf[:tags] || []) -> false
-      is_nil(envelope_from) -> false
-      true ->
-        case String.split(envelope_from, "@") do
-          [_, domain] when domain != "" -> DMARC.aligned?(domain, from_domain, mode)
-          _ -> false
-        end
-    end
-  end
-
-  @doc false
-  def dkim_aligned?(meta, from_domain, mode) do
-    # Two upstreams may have produced a DKIM verdict:
-    #   * FeatherAdapters.SpamFilters.DKIM (coarse; no d= info)
-    #   * FeatherAdapters.SpamFilters.Rspamd (symbols include DKIM_SIGNED /
-    #     DKIM_SIGNATURE_VALID; d= not exposed by default)
-    # Without d=, we treat a pass as relaxed-aligned with the From domain.
-    # See moduledoc "Limitation".
-    case get_in(meta, [:spam, FeatherAdapters.SpamFilters.DKIM]) do
-      %{tags: tags, verdict: :ham} ->
-        :dkim_pass in tags and (mode == :relaxed or false)
-
-      _ ->
-        dkim_from_rspamd?(meta, from_domain, mode)
-    end
-  end
-
-  defp dkim_from_rspamd?(meta, _from_domain, _mode) do
-    case get_in(meta, [:spam, FeatherAdapters.SpamFilters.Rspamd]) do
-      %{tags: tags} ->
-        Enum.any?(tags, fn t ->
-          s = to_string(t)
-          s in ["DKIM_SIGNATURE_VALID", "R_DKIM_ALLOW"]
-        end)
-
-      _ ->
-        false
+      :pass in results -> :pass
+      :temperror in results -> :temperror
+      true -> :fail
     end
   end
 end

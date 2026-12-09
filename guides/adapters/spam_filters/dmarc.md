@@ -1,12 +1,9 @@
 # DMARC
 
 The `DMARC` adapter enforces the From-domain's DMARC policy by
-composing the SPF and DKIM verdicts already produced earlier in the
-pipeline with the policy record at `_dmarc.<from-domain>`.
-
-Unlike the other spam filters, it does **not** shell out — it reads
-`meta[:spam]` entries left by SPF / DKIM (or Rspamd) and a single
-`TXT` DNS lookup.
+composing the SPF verdict produced earlier in the pipeline and its own
+DKIM check (`Feather.DKIM`) with the policy record at
+`_dmarc.<from-domain>`.
 
 See [`FeatherAdapters.SpamFilters.DMARC`](`FeatherAdapters.SpamFilters.DMARC`).
 
@@ -14,9 +11,10 @@ See [`FeatherAdapters.SpamFilters.DMARC`](`FeatherAdapters.SpamFilters.DMARC`).
 
 ## Pipeline ordering
 
-`DMARC` **must** come after both `SPF` and `DKIM` (or after `Rspamd`
-if you use it instead). Place it on the `DATA` phase so the `From:`
-header is parsable.
+`DMARC` **must** come after `SPF`, whose verdict it reads from
+`meta[:spam]`. It verifies DKIM signatures itself, so the `DKIM` spam
+filter is optional (keep it if you want its score). Place it on the
+`DATA` phase so the `From:` header is parsable.
 
 ```text
 … → SPF (MAIL) → DKIM (DATA) → DMARC (DATA) → …
@@ -31,9 +29,9 @@ header is parsable.
 | `:mode` | `:enforce` | `:report_only` records the result without producing spam verdicts. |
 | `:policy_override` | `nil` | `:none \| :quarantine \| :reject` to ignore the published `p=`. |
 | `:scores` | see below | `policy → score` mapping. |
-| `:timeout` | `3_000` | DNS lookup timeout (ms). |
+| `:timeout` | `3_000` | DNS lookup timeout (ms), for the policy record and DKIM keys. |
 | `:on_spam` | `:reject` | See `FeatherAdapters.SpamFilters.Action`. |
-| `:on_defer` | `:pass` | Action when DNS errors. |
+| `:on_defer` | `:pass` | Action when the policy record can't be looked up. |
 
 Default scoring:
 
@@ -55,7 +53,16 @@ Default scoring:
 | Both fail, `p=quarantine` | `{:spam, 6.0, [:dmarc_fail, :p_quarantine]}` |
 | Both fail, `p=reject` | `{:spam, 10.0, [:dmarc_fail, :p_reject]}` |
 | `pct=` skips the sample | `{:ham, 0.0, [:dmarc_fail, …, :pct_skipped]}` |
-| DNS error | `:defer` |
+| Policy record lookup fails | `:defer` |
+| Would fail under `p=quarantine` or `p=reject`, but the DKIM key lookup of an aligned signature failed, or SPF had a temporary error for an aligned domain | `{:defer, score, [:dmarc_temperror, …]}` |
+
+The last follows `:on_spam`, except that a rejection is temporary (`451`):
+the check may pass when the sender tries again. `:on_defer` doesn't
+apply, because accepting the message would let a forger through by
+naming a subdomain whose DNS is broken.
+
+A missing or hanging `spfquery` is a temporary SPF error too. Until it is
+fixed, mail whose SPF domain aligns gets the `451` unless it passes by DKIM.
 
 ---
 
@@ -67,6 +74,12 @@ Default scoring:
 | `:relaxed` (default) | Same organizational domain, by the public suffix list: `mail.example.com` and `news.example.com` align, `a.co.uk` and `b.co.uk` do not. |
 
 Read from the DMARC record's `aspf=` and `adkim=` tags.
+
+DKIM alignment compares the From domain with the `d=` of each
+signature that verifies. A valid signature by any other domain does not
+align: a sender who signs with their own domain cannot pass DMARC for a
+From domain they do not control. Signatures are only verified when SPF
+did not already align, and only those whose `d=` would align.
 
 ---
 
@@ -82,14 +95,3 @@ Read from the DMARC record's `aspf=` and `adkim=` tags.
 For a soft rollout, use `mode: :report_only` first — verdicts are
 recorded in `meta[:spam]` and visible to logging, but no message is
 rejected.
-
----
-
-## Limitation
-
-`opendkim-testmsg` (used by the bundled DKIM adapter) does not expose
-per-signature `d=` values. The DMARC alignment check therefore treats
-a DKIM-pass verdict as **relaxed-aligned with the From domain**. This
-is pragmatic but not strict RFC 7489 conformance. For strict DKIM
-alignment, run Rspamd and let its DKIM symbols populate
-`meta[:spam][Rspamd]` instead.

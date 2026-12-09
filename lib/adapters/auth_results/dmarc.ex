@@ -22,6 +22,12 @@ defmodule FeatherAdapters.AuthResults.DMARC do
       several From fields, addresses in different domains, or a malformed
       address (RFC 7489 §6.6.1). These are recorded as `permerror`.
     * `:on_temperror` — `:pass_through` (default), `:tempfail`, or `:reject`.
+      Applies when the policy record cannot be looked up, and to a message
+      that fails under `p=reject` when a DKIM key or SPF lookup that could
+      have made it pass failed (RFC 7489 §11.2: `temperror`). In the
+      second case `on_fail: :reject` gives a 451 even with
+      `:pass_through`, or a forger could get past it by naming a
+      subdomain whose DNS is broken.
 
   ## Recorded properties
 
@@ -40,6 +46,7 @@ defmodule FeatherAdapters.AuthResults.DMARC do
     %{
       timeout: Keyword.get(opts, :timeout, @default_timeout),
       policy_override: Keyword.get(opts, :policy_override),
+      lookup: Keyword.get(opts, :lookup, &lookup_dmarc/2),
       opts: opts
     }
   end
@@ -47,35 +54,22 @@ defmodule FeatherAdapters.AuthResults.DMARC do
   @impl true
   def data(rfc822, meta, state) do
     with {:ok, from_domain} <- DMARC.from_domain(rfc822),
-         {:ok, record} <- lookup_dmarc(from_domain, state.timeout) do
+         {:ok, record} <- state.lookup.(from_domain, state.timeout) do
       policy = parse_record(record)
       policy = if state.policy_override, do: Map.put(policy, :p, state.policy_override), else: policy
 
-      spf_aligned? = spf_aligned?(meta, from_domain, policy.aspf)
-      dkim_aligned? = dkim_aligned?(meta, from_domain, policy.adkim)
-
+      # :pass, :temperror or :fail
       result =
-        cond do
-          spf_aligned? or dkim_aligned? -> :pass
-          policy.p == :none -> :fail
-          policy.p == :quarantine -> :fail
-          policy.p == :reject -> :fail
-          true -> :fail
-        end
+        with spf when spf != :pass <- spf_alignment(meta, from_domain, policy.aspf),
+             :fail <- dkim_alignment(meta, from_domain, policy.adkim),
+             do: spf
 
-      properties = [{"header.from", from_domain}]
-      meta = AuthResults.record(meta, :dmarc, result, properties)
+      meta = AuthResults.record(meta, :dmarc, result, [{"header.from", from_domain}])
       AuthResults.log(:dmarc, result, meta)
 
-      case result do
-        :fail when policy.p == :reject ->
-          case AuthResults.apply_policy(:dmarc, :fail, state.opts) do
-            :cont -> {:ok, meta, state}
-            {:halt, reason} -> {:halt, reason, state}
-          end
-
-        _ ->
-          {:ok, meta, state}
+      case policy.p == :reject and enforce(result, state.opts) do
+        {:halt, reason} -> {:halt, reason, state}
+        _ -> {:ok, meta, state}
       end
     else
       {:error, :no_from} ->
@@ -110,6 +104,15 @@ defmodule FeatherAdapters.AuthResults.DMARC do
 
   @impl true
   def format_reason(reason), do: AuthResults.format_reason(reason) || inspect(reason)
+
+  # A rejection must not be for good when the message may yet pass.
+  defp enforce(:temperror, opts) do
+    with :cont <- AuthResults.apply_policy(:dmarc, :temperror, opts),
+         {:halt, _} <- AuthResults.apply_policy(:dmarc, :fail, opts),
+         do: {:halt, {:auth_deferred, :dmarc}}
+  end
+
+  defp enforce(result, opts), do: AuthResults.apply_policy(:dmarc, result, opts)
 
   # ---- DMARC record lookup -------------------------------------------------
 
@@ -159,43 +162,42 @@ defmodule FeatherAdapters.AuthResults.DMARC do
 
   # ---- Alignment checks ----------------------------------------------------
 
-  defp spf_aligned?(meta, from_domain, mode) do
-    case find_entry(meta, :spf) do
-      %{result: :pass, properties: props} ->
-        case Keyword.new(props, fn {k, v} -> {String.to_atom(k), v} end)[:"smtp.mailfrom"] do
-          nil -> false
-          mailfrom ->
-            case String.split(mailfrom, "@") do
-              [_, env_domain] -> DMARC.aligned?(env_domain, from_domain, mode)
-              _ -> false
-            end
-        end
-
-      _ ->
-        false
+  defp spf_alignment(meta, from_domain, mode) do
+    with %{result: result, properties: props} when result in [:pass, :temperror] <-
+           List.first(entries(meta, :spf)),
+         {_, mailfrom} <- List.keyfind(props, "smtp.mailfrom", 0),
+         [_, domain] <- String.split(mailfrom, "@"),
+         true <- DMARC.aligned?(domain, from_domain, mode) do
+      result
+    else
+      _ -> :fail
     end
   end
 
-  defp dkim_aligned?(meta, from_domain, mode) do
-    case find_entry(meta, :dkim) do
-      %{result: :pass, properties: props} ->
-        case List.keyfind(props, "header.d", 0) do
-          {_, d} -> DMARC.aligned?(d, from_domain, mode)
-          nil -> false
-        end
+  # AuthResults.DKIM records one entry per signature; any passing
+  # signature whose d= aligns with the From domain is enough
+  # (RFC 7489 §4.2).
+  @doc false
+  @spec dkim_alignment(map(), String.t(), :strict | :relaxed) :: :pass | :temperror | :fail
+  def dkim_alignment(meta, from_domain, mode) do
+    results =
+      for %{result: result, properties: props} when result in [:pass, :temperror] <-
+            entries(meta, :dkim),
+          {_, d} <- [List.keyfind(props, "header.d", 0)],
+          DMARC.aligned?(d, from_domain, mode),
+          do: result
 
-      _ ->
-        false
+    cond do
+      :pass in results -> :pass
+      :temperror in results -> :temperror
+      true -> :fail
     end
   end
 
-  defp find_entry(meta, method) do
+  defp entries(meta, method) do
     case meta[:auth_results] do
-      list when is_list(list) ->
-        Enum.find(list, fn e -> e.method == method end)
-
-      _ ->
-        nil
+      list when is_list(list) -> Enum.filter(list, fn e -> e.method == method end)
+      _ -> []
     end
   end
 end

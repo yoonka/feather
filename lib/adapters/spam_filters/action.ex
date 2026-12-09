@@ -17,6 +17,9 @@ defmodule FeatherAdapters.SpamFilters.Action do
     * `:on_defer`  — what to do when verdict is `:defer` (scanner
                      temporarily unavailable). Default: `:pass`.
 
+  A `{:defer, score, tags}` verdict follows `:on_spam`, with a 451 in place
+  of a rejection.
+
   ### Supported actions
 
   An action may be a single atom/tuple, or a list (tried in order; first
@@ -87,6 +90,12 @@ defmodule FeatherAdapters.SpamFilters.Action do
         policy = Keyword.get(opts, :on_defer, :pass)
         apply_action(policy, 0, [], meta, module, :defer)
 
+      {:defer, score, tags} ->
+        case apply_verdict({:spam, score, tags}, meta, module, opts) do
+          {:halt, {:spam_rejected, _, _, _}} -> {:halt, {:spam_deferred, module}}
+          other -> other
+        end
+
       {:spam, score, tags} ->
         policy = Keyword.get(opts, :on_spam, :reject)
         apply_action(policy, score, tags, meta, module, :spam)
@@ -146,12 +155,16 @@ defmodule FeatherAdapters.SpamFilters.Action do
   # ---- meta enrichment -----------------------------------------------------
 
   # Record every verdict carrying a numeric score so downstream adapters can
-  # see it regardless of action policy.
+  # see it regardless of action policy, and that a filter could not tell
+  # (DMARC needs to know that of SPF).
   defp record(meta, module, {:spam, score, tags}),
     do: put_spam(meta, module, %{verdict: :spam, score: score, tags: tags})
 
   defp record(meta, module, {:ham, score, tags}),
     do: put_spam(meta, module, %{verdict: :ham, score: score, tags: tags})
+
+  defp record(meta, module, :defer),
+    do: put_spam(meta, module, %{verdict: :defer, score: 0.0, tags: []})
 
   defp record(meta, _module, _other), do: meta
 

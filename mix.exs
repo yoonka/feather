@@ -150,6 +150,17 @@ defmodule FeatherMail.MixProject do
           FeatherAdapters.Transformers.SpamHeaders,
           FeatherAdapters.Transformers.Quarantine
         ],
+        "✉️ Message Authentication": [
+          Feather.DKIM,
+          Feather.DKIM.Canonicalization,
+          Feather.DKIM.Crypto,
+          Feather.DKIM.Key,
+          Feather.DKIM.Message,
+          Feather.DKIM.Result,
+          Feather.DKIM.Signature,
+          Feather.DKIM.TagList,
+          FeatherAdapters.OpenDKIMTestmsg
+        ],
         "🛡️ Spam Filters": [
           FeatherAdapters.SpamFilters,
           FeatherAdapters.SpamFilters.Action,
