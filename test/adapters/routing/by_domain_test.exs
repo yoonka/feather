@@ -42,6 +42,22 @@ defmodule FeatherAdapters.Routing.ByDomainTest do
     }
   end
 
+  test "expands aliases from its :transformers before choosing routes" do
+    aliases = %{"team@example.com" => ["alice@example.com", "bob@elsewhere.test"]}
+
+    state =
+      ByDomain.init_session(
+        transformers: [{FeatherAdapters.Transformers.Simple.AliasResolver, aliases: aliases}],
+        routes: routes()
+      )
+
+    meta = %{from: "sender@example.org", to: ["team@example.com"]}
+    assert {:ok, _meta, _state} = ByDomain.deliver(@msg, meta, state)
+
+    assert_received {:delivered, :local, _raw, %{to: ["alice@example.com"]}}
+    assert_received {:delivered, :remote, _raw, %{to: ["bob@elsewhere.test"]}}
+  end
+
   test "narrows :to per route but carries the rest of the session meta forward" do
     meta = %{
       from: "sender@example.org",
