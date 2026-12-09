@@ -348,7 +348,8 @@ defmodule Feather.DKIMTest do
           "bh=YQ==; b=YQ==; " <> tag <> "\r\n" <> @message
       end
 
-      for tag <- ["l=" <> digits, "t=" <> digits, "x=" <> digits, "t=+1", "l=-1", "z=a#{spaces}b"] do
+      # An empty tag, too.
+      for tag <- ["; n=x", "l=" <> digits, "t=" <> digits, "x=" <> digits, "t=+1", "l=-1", "z=a#{spaces}b"] do
         {micros, results} = :timer.tc(fn -> verify(field.(tag), %{}) end)
         assert [%Result{result: :permerror}] = results
         assert micros < 2_000_000

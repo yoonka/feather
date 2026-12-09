@@ -17,12 +17,15 @@ defmodule FeatherAdapters.Transformers.HeaderSanitizer do
 
     * **Submission (MSA)** — strip the full default set so authenticated
       clients cannot forge any trust header.
-    * **Border MTA** — strip `authentication-results` (plus the rest,
-      except `received`) *before*
+    * **Border MTA** — strip `authentication-results` (and the
+      `x-spam-*` headers) *before*
       `FeatherAdapters.Transformers.AuthenticationResults` runs, so a
       forged inbound verdict bearing our `authserv_id` is removed and then
       replaced with our own (RFC 8601 §5). Order the sanitizer first in
-      the `:transformers` list.
+      the `:transformers` list. Keep `received`, `dkim-signature` and
+      `arc-*`: they are trace or signed evidence, a forged one fails
+      verification, and stripping a real ARC chain breaks it for every
+      later hop (RFC 8617).
     * **Internal MDA** — omit `authentication-results` from `:headers`
       so the verdict stamped by the trusted upstream MTA survives to the
       mailbox.

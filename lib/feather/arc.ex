@@ -1,0 +1,432 @@
+defmodule Feather.ARC do
+  @moduledoc """
+  Authenticated Received Chain (ARC, RFC 8617) validation.
+
+  An intermediary that forwards or changes a message (a forwarder, a
+  mailing list) can record the authentication results it saw in an
+  *ARC Set* of three header fields:
+
+    * `ARC-Authentication-Results` (AAR) — the results, like an
+      `Authentication-Results` field with an instance tag `i=`
+    * `ARC-Message-Signature` (AMS) — a DKIM-style signature over the
+      message as that intermediary sent it on
+    * `ARC-Seal` (AS) — a signature over all ARC Sets so far, binding
+      them into a chain, with the chain status it saw (`cv=`)
+
+  `verify/2` runs the validator algorithm of RFC 8617 §5.2 and returns a
+  `Feather.ARC.Result` with the *Chain Validation Status*: `:none` (no
+  chain), `:pass` or `:fail`.
+
+  Every failure is permanent (§5.2.1): a DNS failure while fetching a
+  key fails the chain, it is not a temporary error. A failed chain must
+  be treated like no chain at all (§5.2); a passing one tells the
+  receiver which intermediaries vouch for which results, and whether to
+  trust them is local policy.
+
+  Canonicalization, key lookup and signature checks come from
+  `Feather.DKIM`.
+  """
+
+  alias Feather.ARC.{Result, Set}
+  alias Feather.DKIM.{Canonicalization, Crypto, Key, Message, TagList}
+
+  @max_sets 50
+  @default_timeout 5_000
+
+  @doc """
+  Validates the ARC chain on `raw` (a message or a parsed
+  `Feather.DKIM.Message`).
+
+  Options:
+
+    * `:resolver` — key lookup, see `Feather.DKIM.Key.fetch/3`
+    * `:timeout` — how long the key lookups may take, all together, in
+      ms. A key not fetched by then counts as missing. Default:
+      #{@default_timeout}
+    * `:now` — Unix time, for `x=`
+  """
+  @spec verify(binary() | Message.t(), keyword()) :: Result.t()
+  def verify(raw_or_message, opts \\ [])
+
+  def verify(raw, opts) when is_binary(raw), do: verify(Message.parse(raw), opts)
+
+  def verify(%Message{} = message, opts) do
+    # A chain of 50 sets may need 100 keys, all from names of its choosing.
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+    opts = Keyword.put_new(opts, :deadline, System.monotonic_time(:millisecond) + timeout)
+
+    fields = %{
+      aar: Message.fields(message, "arc-authentication-results"),
+      ams: Message.fields(message, "arc-message-signature"),
+      as: Message.fields(message, "arc-seal")
+    }
+
+    if Enum.all?(Map.values(fields), &(&1 == [])) do
+      %Result{result: :none}
+    else
+      case collect(fields) do
+        {:ok, by_instance} -> validate(message, by_instance, opts)
+        {:error, reason} -> fail(reason, [])
+      end
+    end
+  end
+
+  # ---- Step 1: collect the ARC Sets -----------------------------------------
+
+  # instance => %{aar: [texts], ams: [texts], as: [texts]}
+  defp collect(fields) do
+    tagged =
+      for {kind, texts} <- fields, text <- texts do
+        {kind, text, instance(kind, text)}
+      end
+
+    if Enum.any?(tagged, &match?({_, _, :error}, &1)) do
+      {:error, :bad_instance}
+    else
+      {:ok,
+       Enum.reduce(tagged, %{}, fn {kind, text, {:ok, i}}, acc ->
+         Map.update(acc, i, %{kind => [text]}, fn set ->
+           Map.update(set, kind, [text], &(&1 ++ [text]))
+         end)
+       end)}
+    end
+  end
+
+  defp instance(:aar, text) do
+    case Regex.run(~r/\A[ \t\r\n]*i[ \t\r\n]*=[ \t\r\n]*([0-9]+)[ \t\r\n]*;/, Message.value(text)) do
+      [_, i] -> instance_value(i)
+      nil -> :error
+    end
+  end
+
+  defp instance(_signature, text) do
+    with {:ok, tags} <- TagList.parse(Message.value(text)),
+         i when is_binary(i) <- tags["i"] do
+      instance_value(i)
+    else
+      _ -> :error
+    end
+  end
+
+  # One or two digits (RFC 8617 §4.2.1).
+  defp instance_value(i) do
+    case digits(i, 2) do
+      {:ok, n} when n >= 1 -> {:ok, n}
+      _ -> :error
+    end
+  end
+
+  # ---- Steps 2–7 ------------------------------------------------------------
+
+  defp validate(message, by_instance, opts) do
+    n = by_instance |> Map.keys() |> Enum.max()
+
+    with :ok <- check_count(n),
+         {:ok, sets} <- structure(by_instance, n),
+         :ok <- check_latest_cv(sets),
+         :ok <- check_cvs(sets) do
+      verify_signatures(message, sets, opts)
+    else
+      {:error, reason, sets} -> fail(reason, sets)
+      {:error, reason} -> fail(reason, [])
+    end
+  end
+
+  defp check_count(n) when n > @max_sets, do: {:error, :too_many_sets}
+  defp check_count(_n), do: :ok
+
+  # §5.2 step 3 A/B: exactly one of each field for every instance 1..N.
+  defp structure(by_instance, n) do
+    complete? =
+      Map.keys(by_instance) |> Enum.sort() == Enum.to_list(1..n) and
+        Enum.all?(by_instance, fn {_i, set} ->
+          match?(%{aar: [_], ams: [_], as: [_]}, set)
+        end)
+
+    if complete? do
+      sets =
+        for i <- 1..n do
+          %{aar: [aar], ams: [ams], as: [as]} = by_instance[i]
+          parse_set(i, aar, ams, as)
+        end
+
+      case Enum.find(sets, &match?({:error, _}, &1)) do
+        nil -> {:ok, sets}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      # §5.2 step 2 still applies to a malformed chain whose newest seal
+      # says fail, but the result is fail either way.
+      {:error, :malformed_chain}
+    end
+  end
+
+  defp parse_set(i, aar, ams_text, as_text) do
+    with {:ok, ams} <- parse_ams(ams_text),
+         {:ok, seal} <- parse_seal(as_text) do
+      %Set{
+        instance: i,
+        cv: seal.cv,
+        seal_domain: seal.domain,
+        seal_selector: seal.selector,
+        ams_domain: ams.domain,
+        ams_selector: ams.selector,
+        authentication_results: aar_payload(aar),
+        aar_field: aar,
+        ams_field: ams_text,
+        seal_field: as_text,
+        ams: ams,
+        seal: seal
+      }
+    end
+  end
+
+  # Everything after "i=N;" in the AAR: the authres-payload.
+  defp aar_payload(aar) do
+    aar
+    |> Message.value()
+    |> then(&Regex.replace(~r/\A[ \t\r\n]*i[ \t\r\n]*=[ \t\r\n]*[0-9]+[ \t\r\n]*;/, &1, ""))
+    |> String.replace(~r/\r\n[ \t]+/, " ")
+    |> TagList.trim_fws()
+  end
+
+  # §5.2 step 2.
+  defp check_latest_cv(sets) do
+    if List.last(sets).cv == :fail, do: {:error, :chain_marked_failed, sets}, else: :ok
+  end
+
+  # §5.2 step 3 C.
+  defp check_cvs(sets) do
+    valid? =
+      Enum.all?(sets, fn
+        %Set{instance: 1, cv: cv} -> cv == :none
+        %Set{cv: cv} -> cv == :pass
+      end)
+
+    if valid?, do: :ok, else: {:error, :bad_cv, sets}
+  end
+
+  defp verify_signatures(message, sets, opts) do
+    latest = List.last(sets)
+    now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:second) end)
+
+    # §5.2 step 4.
+    case verify_ams(message, latest, now, opts) do
+      :ok ->
+        # Step 6: every seal, newest first. Step 5, oldest-pass, comes after,
+        # so that a broken chain does not cost a key lookup for every set.
+        case Enum.find_value(Enum.reverse(sets), &seal_failure(&1, sets, opts)) do
+          nil ->
+            %Result{
+              result: :pass,
+              instance: latest.instance,
+              oldest_pass: oldest_pass(message, sets, now, opts),
+              sets: sets
+            }
+
+          reason ->
+            fail(reason, sets)
+        end
+
+      {:error, reason} ->
+        fail({:ams_invalid, reason}, sets)
+    end
+  end
+
+  # §5.2 step 5: the lowest instance from which every AMS up to N-1
+  # still validates, or 0 when all do.
+  defp oldest_pass(message, sets, now, opts) do
+    sets
+    |> Enum.reverse()
+    |> tl()
+    |> Enum.find_value(0, fn set ->
+      case verify_ams(message, set, now, opts) do
+        :ok -> nil
+        {:error, _} -> set.instance + 1
+      end
+    end)
+  end
+
+  defp seal_failure(%Set{instance: k} = set, sets, opts) do
+    case verify_seal(set, Enum.take(sets, k), opts) do
+      :ok -> nil
+      {:error, reason} -> {:seal_invalid, k, reason}
+    end
+  end
+
+  defp fail(reason, sets) do
+    %Result{
+      result: :fail,
+      reason: reason,
+      instance: if(sets == [], do: nil, else: List.last(sets).instance),
+      sets: sets
+    }
+  end
+
+  # ---- ARC-Message-Signature ------------------------------------------------
+
+  @ams_required ~w(i a b bh d h s)
+
+  defp parse_ams(field) do
+    with {:ok, tags} <- TagList.parse(Message.value(field)),
+         true <- Enum.all?(@ams_required, &Map.has_key?(tags, &1)) || {:error, :missing_tag},
+         {:ok, algorithm} <- Crypto.parse_algorithm(tags["a"]),
+         {:ok, canon} <- Canonicalization.parse(tags["c"]),
+         {:ok, signature} <- base64(tags["b"]),
+         {:ok, body_hash} <- base64(tags["bh"]),
+         {:ok, headers} <- ams_headers(tags["h"]),
+         {:ok, length} <- optional_int(tags["l"], 76),
+         {:ok, expiration} <- optional_int(tags["x"], 12) do
+      {:ok,
+       %{
+         field: field,
+         algorithm: algorithm,
+         canonicalization: canon,
+         signature: signature,
+         body_hash: body_hash,
+         headers: headers,
+         length: length,
+         expiration: expiration,
+         domain: domain(tags["d"]),
+         selector: TagList.strip_fws(tags["s"])
+       }}
+    else
+      {:error, reason} -> {:error, {:malformed_ams, reason}}
+    end
+  end
+
+  # §4.1.2 forbids a sealer from listing ARC header fields in h=. A
+  # validator checks the signature as given, except that an AMS covering
+  # an ARC-Seal fails: the seal is added after the AMS, so no valid AMS
+  # can cover it (this is also what the ARC test suite expects). Blank
+  # names (h= empty, or "from::to") select nothing.
+  defp ams_headers(value) do
+    names =
+      value
+      |> String.split(":")
+      |> Enum.map(&(&1 |> TagList.strip_fws() |> String.downcase()))
+      |> Enum.reject(&(&1 == ""))
+
+    if "arc-seal" in names, do: {:error, :signs_arc_seal}, else: {:ok, names}
+  end
+
+  defp verify_ams(message, %Set{ams: ams}, now, opts) do
+    {hc, bc} = ams.canonicalization
+    body = Canonicalization.body(bc, message.body)
+
+    with :ok <- expiration(ams.expiration, now),
+         {:ok, body} <- truncate(body, ams.length),
+         true <- Crypto.hash(body) == ams.body_hash || {:error, :body_hash_mismatch},
+         {:ok, key} <- fetch_key(ams.domain, ams.selector, ams.algorithm, opts) do
+      fields = Message.select(message, ams.headers, [ams.field])
+      data = Canonicalization.header_data(hc, fields, ams.field)
+
+      if Crypto.verify(ams.algorithm, data, ams.signature, key.key),
+        do: :ok,
+        else: {:error, :bad_signature}
+    end
+  end
+
+  defp expiration(nil, _now), do: :ok
+  defp expiration(x, now) when now <= x, do: :ok
+  defp expiration(_x, _now), do: {:error, :signature_expired}
+
+  defp truncate(body, nil), do: {:ok, body}
+  defp truncate(body, l) when l <= byte_size(body), do: {:ok, binary_part(body, 0, l)}
+  defp truncate(_body, _l), do: {:error, :body_too_short}
+
+  # ---- ARC-Seal -------------------------------------------------------------
+
+  @seal_required ~w(i a b d s cv)
+
+  defp parse_seal(field) do
+    with {:ok, tags} <- TagList.parse(Message.value(field)),
+         true <- Enum.all?(@seal_required, &Map.has_key?(tags, &1)) || {:error, :missing_tag},
+         :ok <- no_h_tag(tags),
+         {:ok, algorithm} <- Crypto.parse_algorithm(tags["a"]),
+         {:ok, signature} <- base64(tags["b"]),
+         {:ok, cv} <- cv(tags["cv"]) do
+      {:ok,
+       %{
+         field: field,
+         algorithm: algorithm,
+         signature: signature,
+         cv: cv,
+         domain: domain(tags["d"]),
+         selector: TagList.strip_fws(tags["s"])
+       }}
+    else
+      {:error, reason} -> {:error, {:malformed_seal, reason}}
+    end
+  end
+
+  # §4.1.3: an h= tag in a seal fails the chain.
+  defp no_h_tag(%{"h" => _}), do: {:error, :h_tag_in_seal}
+  defp no_h_tag(_tags), do: :ok
+
+  defp cv(value) do
+    case value |> TagList.strip_fws() |> String.downcase() do
+      "none" -> {:ok, :none}
+      "pass" -> {:ok, :pass}
+      "fail" -> {:ok, :fail}
+      _ -> {:error, :bad_cv}
+    end
+  end
+
+  # §5.1.1: the seal of instance k covers sets 1..k — AAR, AMS, AS in
+  # that order — with relaxed canonicalization, its own b= emptied.
+  defp verify_seal(%Set{seal: seal}, chain, opts) do
+    {earlier, [current]} = Enum.split(chain, -1)
+
+    data =
+      IO.iodata_to_binary([
+        Enum.map(earlier, fn s ->
+          [s.aar_field, s.ams_field, s.seal_field]
+          |> Enum.map(&Canonicalization.header(:relaxed, &1))
+        end),
+        Canonicalization.header(:relaxed, current.aar_field),
+        Canonicalization.header(:relaxed, current.ams_field),
+        Canonicalization.signature_field(:relaxed, current.seal_field)
+      ])
+
+    with {:ok, key} <- fetch_key(seal.domain, seal.selector, seal.algorithm, opts) do
+      if Crypto.verify(seal.algorithm, data, seal.signature, key.key),
+        do: :ok,
+        else: {:error, :bad_signature}
+    end
+  end
+
+  # ---- Shared ---------------------------------------------------------------
+
+  # §5.2.1: every error is permanent, DNS failures included.
+  defp fetch_key(domain, selector, algorithm, opts) do
+    with {:ok, key} <- Key.fetch(domain, selector, opts) do
+      if Key.usable?(key, algorithm), do: {:ok, key}, else: {:error, :inapplicable_key}
+    end
+  end
+
+  defp base64(value) do
+    case Base.decode64(TagList.strip_fws(value)) do
+      {:ok, bin} when bin != "" -> {:ok, bin}
+      _ -> {:error, :malformed_signature}
+    end
+  end
+
+  defp optional_int(nil, _max_digits), do: {:ok, nil}
+
+  defp optional_int(value, max_digits) do
+    with :error <- digits(value, max_digits), do: {:error, :malformed_signature}
+  end
+
+  # String.to_integer raises on a number of a few million digits.
+  defp digits(value, max) do
+    value = TagList.strip_fws(value)
+
+    if byte_size(value) <= max and Regex.match?(~r/\A[0-9]+\z/, value),
+      do: {:ok, String.to_integer(value)},
+      else: :error
+  end
+
+  defp domain(value),
+    do: value |> TagList.strip_fws() |> String.downcase() |> String.trim_trailing(".")
+end

@@ -151,6 +151,9 @@ defmodule FeatherMail.MixProject do
           FeatherAdapters.Transformers.Quarantine
         ],
         "✉️ Message Authentication": [
+          Feather.ARC,
+          Feather.ARC.Result,
+          Feather.ARC.Set,
           Feather.DKIM,
           Feather.DKIM.Canonicalization,
           Feather.DKIM.Crypto,
