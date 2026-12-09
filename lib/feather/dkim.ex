@@ -161,7 +161,13 @@ defmodule Feather.DKIM do
   defp sign_timestamp(nil), do: System.os_time(:second)
   defp sign_timestamp(t) when is_integer(t), do: t
 
-  defp header_names(message, opts) do
+  @doc false
+  # The RFC 6376 §5.4.1 list `sign/2` uses by default.
+  def default_headers, do: @default_headers
+
+  @doc false
+  # Names for h=: each wanted name once per occurrence, then `:oversign`.
+  def header_names(message, opts) do
     wanted = opts |> Keyword.get(:headers, @default_headers) |> Enum.map(&String.downcase/1)
     oversign = opts |> Keyword.get(:oversign, ["from"]) |> Enum.map(&String.downcase/1)
 

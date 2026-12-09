@@ -30,13 +30,16 @@ defmodule FeatherAdapters.AuthResults.ARC do
   `header.oldest-pass` is the oldest instance whose
   ARC-Message-Signature still validates, 0 when all do.
 
+  For setup, see the [ARC how-to](set_up_arc.html).
+
   ## `meta[:arc]`
 
   The `Feather.ARC.Result`, with every `Feather.ARC.Set` (who sealed
   it, and the authentication results it recorded). Later stages can use
   it for local policy, such as accepting a DMARC failure when a trusted
-  intermediary recorded a DMARC pass, and an ARC sealer needs it to
-  add the next set.
+  intermediary recorded a DMARC pass.
+  `FeatherAdapters.Transformers.ARCSealer` reads it to add the next set
+  without validating the chain a second time.
 
   ## No reject
 
@@ -75,7 +78,7 @@ defmodule FeatherAdapters.AuthResults.ARC do
 
     meta =
       meta
-      |> AuthResults.record(:arc, result.result, properties(result, meta))
+      |> AuthResults.record(:arc, result.result, properties(result, meta[:ip]))
       |> Map.put(:arc, result)
 
     AuthResults.log(:arc, result.result, meta)
@@ -86,13 +89,15 @@ defmodule FeatherAdapters.AuthResults.ARC do
   @impl true
   def format_reason(reason), do: AuthResults.format_reason(reason) || inspect(reason)
 
-  defp properties(%ARC.Result{result: :none}, _meta), do: []
+  @doc false
+  # The A-R properties for a chain result; also used by ARCSealer.
+  def properties(%ARC.Result{result: :none}, _ip), do: []
 
-  defp properties(%ARC.Result{} = result, meta) do
+  def properties(%ARC.Result{} = result, ip) do
     [
       result.result == :fail && {"reason", reason_text(result.reason)},
       result.result == :pass && {"header.oldest-pass", Integer.to_string(result.oldest_pass)},
-      remote_ip(meta[:ip]) && {"smtp.remote-ip", remote_ip(meta[:ip])}
+      remote_ip(ip) && {"smtp.remote-ip", remote_ip(ip)}
     ]
     |> Enum.filter(&is_tuple/1)
   end

@@ -1,6 +1,6 @@
 defmodule Feather.ARC do
   @moduledoc """
-  Authenticated Received Chain (ARC, RFC 8617) validation.
+  Authenticated Received Chain (ARC, RFC 8617): validating and sealing.
 
   An intermediary that forwards or changes a message (a forwarder, a
   mailing list) can record the authentication results it saw in an
@@ -15,7 +15,8 @@ defmodule Feather.ARC do
 
   `verify/2` runs the validator algorithm of RFC 8617 §5.2 and returns a
   `Feather.ARC.Result` with the *Chain Validation Status*: `:none` (no
-  chain), `:pass` or `:fail`.
+  chain), `:pass` or `:fail`. `seal/2` runs the sealer algorithm of
+  §5.1 and adds the next ARC Set.
 
   Every failure is permanent (§5.2.1): a DNS failure while fetching a
   key fails the chain, it is not a temporary error. A failed chain must
@@ -24,7 +25,8 @@ defmodule Feather.ARC do
   trust them is local policy.
 
   Canonicalization, key lookup and signature checks come from
-  `Feather.DKIM`.
+  `Feather.DKIM`. To use ARC in a pipeline, see the
+  [ARC how-to](set_up_arc.html).
   """
 
   alias Feather.ARC.{Result, Set}
@@ -32,6 +34,10 @@ defmodule Feather.ARC do
 
   @max_sets 50
   @default_timeout 5_000
+  @line_width 76
+
+  # RFC 8617 §4.1.2: never covered by an AMS.
+  @unsignable ~w(authentication-results arc-authentication-results arc-message-signature arc-seal)
 
   @doc """
   Validates the ARC chain on `raw` (a message or a parsed
@@ -69,6 +75,273 @@ defmodule Feather.ARC do
         {:error, reason} -> fail(reason, [])
       end
     end
+  end
+
+  # ---- Sealing (RFC 8617 §5.1) ----------------------------------------------
+
+  @doc """
+  Adds the next ARC Set to `raw` and returns the message in SMTP wire
+  form (CRLF line endings) with `ARC-Seal`, `ARC-Message-Signature` and
+  `ARC-Authentication-Results` prepended.
+
+  Seal last: after every change to the message, DKIM signing included
+  (§5.1 step 1), or the new AMS will not verify.
+
+  Options:
+
+    * `:domain`, `:selector`, `:private_key` *(required)* — the sealer's
+      `d=`, `s=` and key (from `Feather.DKIM.Key.load_private/2` or
+      `Feather.DKIM.Key.ed25519_private/1`), used for both the AMS and
+      the seal
+    * `:authentication_results` *(required)* — the AAR's
+      `authres-payload`: the authserv-id and the results this ADMD
+      found, e.g. from `FeatherAdapters.AuthResults.payload/2`. RFC 8617
+      §4.1.1 wants every result in one AAR
+    * `:chain` — the `Feather.ARC.Result` of `verify/2` on this message,
+      as validated on arrival. Used when it still matches the ARC fields
+      on `raw`; otherwise, or when omitted, the chain is validated here
+    * `:headers` — header names the AMS signs. Default: the
+      `Feather.DKIM.sign/2` list plus `dkim-signature` (§4.1.2 asks for
+      DKIM signatures to be covered). `Authentication-Results` and ARC
+      fields are never signed
+    * `:oversign` — as for `Feather.DKIM.sign/2`. Default: `["from"]`
+    * `:canonicalization` — the AMS's `{header, body}`. Default
+      `{:relaxed, :relaxed}`. The seal always uses relaxed
+    * `:timestamp` — `t=` in Unix seconds; default now, `false` to omit
+    * `:resolver`, `:timeout`, `:now` — for validating the chain
+
+  The new set's `cv=` is the chain's status: `none` with no chain,
+  `pass`, or `fail`. A failed chain's seal covers only the new set
+  (§5.1.2), so later validators see it as failed too.
+
+  Errors:
+
+    * `:chain_failed` — the newest seal already says `cv=fail`; once
+      broken, a chain is not continued (§5.1 step 2, §5.1.3)
+    * `:too_many_sets` — the message already carries 50 sets
+    * `:no_from` — the message has no `From:` field to sign
+    * `:bad_authentication_results` — the payload holds a line break
+      that would end the header field
+  """
+  @spec seal(binary(), keyword()) :: {:ok, binary()} | {:error, atom()}
+  def seal(raw, opts) when is_binary(raw) do
+    message = Message.parse(raw)
+    payload = Keyword.fetch!(opts, :authentication_results)
+
+    with :ok <- check_payload(payload),
+         :ok <- check_from(message),
+         :ok <- check_not_failed(message),
+         instance = highest_instance(message) + 1,
+         :ok <- check_count(instance),
+         chain = chain_for(message, opts) do
+      cv = cv_for(chain)
+      key = Keyword.fetch!(opts, :private_key)
+      algorithm = Crypto.algorithm_for(key)
+      timestamp = seal_timestamp(Keyword.get(opts, :timestamp))
+      domain = opts |> Keyword.fetch!(:domain) |> String.downcase()
+      selector = Keyword.fetch!(opts, :selector)
+
+      common = %{
+        instance: instance,
+        algorithm: algorithm,
+        key: key,
+        domain: domain,
+        selector: selector,
+        timestamp: timestamp
+      }
+
+      aar = "ARC-Authentication-Results: i=#{instance}; " <> payload <> "\r\n"
+      ams = ams_field(message, common, opts)
+
+      # §5.1.2: a failed chain's seal covers only the new set.
+      earlier = if cv == "fail", do: [], else: chain.sets
+
+      seal =
+        signed_field("ARC-Seal:", seal_tags(common, cv), fn unsigned ->
+          Crypto.sign(algorithm, seal_data(earlier, aar, ams, unsigned), key)
+        end)
+
+      {:ok, seal <> ams <> aar <> Message.to_crlf(raw)}
+    end
+  end
+
+  defp check_payload(payload) do
+    # Folding (CRLF followed by WSP) is fine; any other line break would
+    # end the field and start a new one.
+    if Regex.match?(~r/\r(?!\n)|(?<!\r)\n|\r\n(?![ \t])/, payload),
+      do: {:error, :bad_authentication_results},
+      else: :ok
+  end
+
+  defp check_from(message) do
+    if Message.count(message, "from") > 0, do: :ok, else: {:error, :no_from}
+  end
+
+  # §5.1 step 2: the newest seal (highest instance) says cv=fail.
+  defp check_not_failed(message) do
+    newest =
+      message
+      |> Message.fields("arc-seal")
+      |> Enum.flat_map(fn text ->
+        case instance(:as, text) do
+          {:ok, i} -> [{i, text}]
+          :error -> []
+        end
+      end)
+      |> Enum.max_by(&elem(&1, 0), fn -> nil end)
+
+    with {_i, text} <- newest,
+         {:ok, tags} <- TagList.parse(Message.value(text)),
+         {:ok, :fail} <- cv(tags["cv"] || "") do
+      {:error, :chain_failed}
+    else
+      _ -> :ok
+    end
+  end
+
+  # The chain validated on arrival, if the ARC fields have not changed
+  # since; otherwise validate it now.
+  defp chain_for(message, opts) do
+    case Keyword.get(opts, :chain) do
+      %Result{} = chain -> if unchanged?(chain, message), do: chain, else: verify(message, opts)
+      nil -> verify(message, opts)
+    end
+  end
+
+  @doc false
+  # Whether the ARC fields on `message` are those `chain` is the result of.
+  def unchanged?(%Result{result: :none}, message), do: arc_fields(message) == []
+  def unchanged?(%Result{result: :fail}, message), do: arc_fields(message) != []
+
+  def unchanged?(%Result{result: :pass, sets: sets}, message) do
+    expected = Enum.flat_map(sets, &[&1.aar_field, &1.ams_field, &1.seal_field])
+    Enum.sort(expected) == Enum.sort(arc_fields(message))
+  end
+
+  defp arc_fields(message) do
+    Enum.flat_map(
+      ~w(arc-authentication-results arc-message-signature arc-seal),
+      &Message.fields(message, &1)
+    )
+  end
+
+  # §5.1 step 3: one more than the highest instance present, readable or
+  # not among the rest.
+  defp highest_instance(message) do
+    [aar: "arc-authentication-results", ams: "arc-message-signature", as: "arc-seal"]
+    |> Enum.flat_map(fn {kind, name} ->
+      for text <- Message.fields(message, name), {:ok, i} <- [instance(kind, text)], do: i
+    end)
+    |> Enum.max(fn -> 0 end)
+  end
+
+  defp cv_for(%Result{result: :none}), do: "none"
+  defp cv_for(%Result{result: :pass}), do: "pass"
+  defp cv_for(%Result{result: :fail}), do: "fail"
+
+  defp seal_timestamp(false), do: nil
+  defp seal_timestamp(nil), do: System.os_time(:second)
+  defp seal_timestamp(t) when is_integer(t), do: t
+
+  defp ams_field(message, common, opts) do
+    {hc, bc} = canon = Keyword.get(opts, :canonicalization, {:relaxed, :relaxed})
+
+    wanted =
+      opts
+      |> Keyword.get(:headers, Feather.DKIM.default_headers() ++ ["dkim-signature"])
+      |> Enum.map(&String.downcase/1)
+      |> Enum.reject(&(&1 in @unsignable))
+
+    oversign =
+      opts |> Keyword.get(:oversign, ["from"]) |> Enum.reject(&(String.downcase(&1) in @unsignable))
+
+    names =
+      Feather.DKIM.header_names(message, Keyword.merge(opts, headers: wanted, oversign: oversign))
+
+    body_hash = Canonicalization.body(bc, message.body) |> Crypto.hash() |> Base.encode64()
+
+    tags = [
+      {"a", Crypto.algorithm_name(common.algorithm)},
+      :b,
+      {"bh", body_hash},
+      {"c", Canonicalization.format(canon)},
+      {"d", common.domain},
+      {"h", header_list(names)},
+      {"i", "#{common.instance}"},
+      {"s", common.selector},
+      common.timestamp && {"t", "#{common.timestamp}"}
+    ]
+
+    signed_field("ARC-Message-Signature:", tags, fn unsigned ->
+      data = Canonicalization.header_data(hc, Message.select(message, names), unsigned)
+      Crypto.sign(common.algorithm, data, common.key)
+    end)
+  end
+
+  # Folded every 20 names: a message may have hundreds of To fields, and a
+  # line at most 998 octets.
+  defp header_list(names) do
+    names |> Enum.chunk_every(20) |> Enum.map_join(":\r\n\t", &Enum.join(&1, ":"))
+  end
+
+  defp seal_tags(common, cv) do
+    [
+      {"a", Crypto.algorithm_name(common.algorithm)},
+      :b,
+      {"cv", cv},
+      {"d", common.domain},
+      {"i", "#{common.instance}"},
+      {"s", common.selector},
+      common.timestamp && {"t", "#{common.timestamp}"}
+    ]
+  end
+
+  # Tags are written in alphabetical order, as the ARC test suite's
+  # reference sealer does, so AMS signatures can be compared with it
+  # byte for byte. `:b` marks where b= goes. It starts and ends a line of its own,
+  # so the field with b= emptied is exactly the field as signed: the
+  # signature is the same under simple and relaxed canonicalization.
+  defp signed_field(name, tags, sign) do
+    {before, [:b | rest]} =
+      tags |> Enum.reject(&(&1 in [nil, false])) |> Enum.split_while(&(&1 != :b))
+
+    head = fold(Enum.map(before, &tag_text(&1, ";")), name) <> "\r\n\tb="
+    tail = ";\r\n\t" <> fold(tag_texts(rest), "")
+
+    signature = sign.(head <> tail) |> Base.encode64()
+    head <> wrap(signature, 64) <> tail <> "\r\n"
+  end
+
+  defp wrap(text, width) when byte_size(text) <= width, do: text
+
+  defp wrap(text, width) do
+    <<line::binary-size(width), rest::binary>> = text
+    line <> "\r\n\t" <> wrap(rest, width)
+  end
+
+  defp tag_texts([]), do: []
+
+  defp tag_texts(tags) do
+    {init, [last]} = Enum.split(tags, -1)
+    Enum.map(init, &tag_text(&1, ";")) ++ [tag_text(last, "")]
+  end
+
+  defp tag_text({k, v}, sep), do: k <> "=" <> v <> sep
+
+  # Joins atoms with single spaces, folding (CRLF TAB) before one that
+  # would pass the line width.
+  defp fold(atoms, start) do
+    atoms
+    |> Enum.reduce({start, String.length(start)}, fn atom, {text, col} ->
+      len = byte_size(atom)
+
+      cond do
+        text == "" -> {atom, len}
+        col + 1 + len > @line_width -> {text <> "\r\n\t" <> atom, 8 + len}
+        true -> {text <> " " <> atom, col + 1 + len}
+      end
+    end)
+    |> elem(0)
   end
 
   # ---- Step 1: collect the ARC Sets -----------------------------------------
@@ -377,23 +650,25 @@ defmodule Feather.ARC do
   # that order — with relaxed canonicalization, its own b= emptied.
   defp verify_seal(%Set{seal: seal}, chain, opts) do
     {earlier, [current]} = Enum.split(chain, -1)
-
-    data =
-      IO.iodata_to_binary([
-        Enum.map(earlier, fn s ->
-          [s.aar_field, s.ams_field, s.seal_field]
-          |> Enum.map(&Canonicalization.header(:relaxed, &1))
-        end),
-        Canonicalization.header(:relaxed, current.aar_field),
-        Canonicalization.header(:relaxed, current.ams_field),
-        Canonicalization.signature_field(:relaxed, current.seal_field)
-      ])
+    data = seal_data(earlier, current.aar_field, current.ams_field, current.seal_field)
 
     with {:ok, key} <- fetch_key(seal.domain, seal.selector, seal.algorithm, opts) do
       if Crypto.verify(seal.algorithm, data, seal.signature, key.key),
         do: :ok,
         else: {:error, :bad_signature}
     end
+  end
+
+  # The data an ARC-Seal signs. Used by both the validator and the sealer.
+  defp seal_data(earlier_sets, aar, ams, seal) do
+    IO.iodata_to_binary([
+      Enum.map(earlier_sets, fn s ->
+        Enum.map([s.aar_field, s.ams_field, s.seal_field], &Canonicalization.header(:relaxed, &1))
+      end),
+      Canonicalization.header(:relaxed, aar),
+      Canonicalization.header(:relaxed, ams),
+      Canonicalization.signature_field(:relaxed, seal)
+    ])
   end
 
   # ---- Shared ---------------------------------------------------------------
