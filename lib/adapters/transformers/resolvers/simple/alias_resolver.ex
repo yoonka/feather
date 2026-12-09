@@ -28,7 +28,7 @@ defmodule FeatherAdapters.Transformers.Simple.AliasResolver do
       ...>   "team@example.com" => ["alice@example.com", "bob@example.com"],
       ...>   "admin@example.com" => "carol@example.com"
       ...> }]
-      iex> FeatherAdapters.Transformers.SimpleAliasResolver.transform(meta, opts)
+      iex> FeatherAdapters.Transformers.Simple.AliasResolver.transform(meta, opts)
       %{to: ["alice@example.com", "bob@example.com", "carol@example.com"]}
 
   ## Usage in a Pipeline

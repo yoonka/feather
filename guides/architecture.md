@@ -71,7 +71,7 @@ Here’s a simple example:
     {FeatherAdapters.Auth.PamAuth, []},
     {FeatherAdapters.Routing.ByDomain, routes: %{...},
         transformers: [
-            {FeatherAdapters.Transformers.SimpleAliasResolver, []}
+            {FeatherAdapters.Transformers.Simple.AliasResolver, aliases: %{...}}
         ]
     },
     {FeatherAdapters.Delivery.MXDelivery, hostname: ..., tls_options: [...]}
