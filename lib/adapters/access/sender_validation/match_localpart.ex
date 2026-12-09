@@ -36,7 +36,7 @@ defmodule FeatherAdapters.Access.SenderValidation.MatchLocalpart do
   """
 
   def authorized_sender?(sender, username, opts) do
-    domains = opts |> Keyword.fetch!(:domains) |> MapSet.new(&String.downcase/1)
+    domains = opts |> Keyword.fetch!(:domains) |> MapSet.new(&Feather.Address.to_ascii!/1)
     allow_plus = Keyword.get(opts, :allow_plus_addressing, true)
 
     case split_address(sender) do

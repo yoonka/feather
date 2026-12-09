@@ -50,7 +50,7 @@ defmodule FeatherAdapters.Access.SenderDomainValidator do
     require_auth = Keyword.get(opts, :require_auth_for_relay, false)
 
     %{
-      allowed_domains: MapSet.new(allowed_domains),
+      allowed_domains: MapSet.new(allowed_domains, &Feather.Address.to_ascii!/1),
       require_auth_for_relay: require_auth
     }
   end
@@ -83,8 +83,8 @@ defmodule FeatherAdapters.Access.SenderDomainValidator do
     do: "550 5.7.1 Sender domain not authorized for relay: #{from}"
 
   defp extract_domain(email) do
-    case String.split(email, "@") do
-      [_user, domain] -> domain
+    case Feather.Address.split(email) do
+      {_local, domain} when is_binary(domain) -> domain
       _ -> ""
     end
   end

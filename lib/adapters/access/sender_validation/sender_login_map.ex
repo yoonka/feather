@@ -130,7 +130,12 @@ defmodule FeatherAdapters.Access.SenderValidation.SenderLoginMap do
     # Split on first run of whitespace
     case Regex.run(~r/^(\S+)\s+(.+)$/, line) do
       [_, sender, users_str] ->
-        sender = String.downcase(sender)
+        # "@example.com" is an entry for a whole domain.
+        sender =
+          case sender do
+            "@" <> domain -> "@" <> Feather.Address.to_ascii!(domain)
+            address -> Feather.Address.comparable(address)
+          end
 
         users =
           users_str
@@ -160,7 +165,6 @@ defmodule FeatherAdapters.Access.SenderValidation.SenderLoginMap do
   end
 
   defp domain_member?(domain, domains) do
-    downcased = String.downcase(domain)
-    Enum.any?(domains, &(String.downcase(&1) == downcased))
+    Enum.any?(domains, &Feather.Address.same_domain?(&1, domain))
   end
 end

@@ -98,7 +98,11 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
   @impl true
   def init_session(opts) do
     %{
-      hostname: Keyword.get(opts, :hostname, Keyword.get(opts, :domain, "localhost")),
+      # EHLO takes an ASCII name (RFC 6531 §3.7.1).
+      hostname:
+        Feather.Address.to_ascii!(
+          Keyword.get(opts, :hostname, Keyword.get(opts, :domain, "localhost"))
+        ),
       tls: Keyword.get(opts, :tls, :always),
       tls_options: Keyword.get(opts, :tls_options, []),
       port: Keyword.get(opts, :port, 25),
@@ -165,7 +169,10 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
                 "[REMOTE] MX host #{host} failed #{rcpt} for #{domain}: #{inspect(reason)}"
               )
 
-        {permanent, temporary} = Enum.split_with(failures, fn {_, r} -> Remote.permanent?(r) end)
+        {permanent, temporary} =
+          failures
+          |> Enum.map(&keep_temporary(&1, pending))
+          |> Enum.split_with(fn {_, r} -> Remote.permanent?(r) and not utf8_unsupported?(r) end)
 
         if temporary == [],
           do: {:halt, {rejected ++ permanent, []}},
@@ -174,6 +181,21 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
 
     rejected ++ pending
   end
+
+  # A host without SMTPUTF8 says nothing about the next one. But when an
+  # earlier host only failed for now, it may yet take the message.
+  defp keep_temporary({rcpt, reason}, pending) do
+    case List.keyfind(pending, rcpt, 0) do
+      {_, earlier} when earlier != :no_mx_hosts ->
+        if utf8_unsupported?(reason), do: {rcpt, earlier}, else: {rcpt, reason}
+
+      _ ->
+        {rcpt, reason}
+    end
+  end
+
+  defp utf8_unsupported?({:smtputf8_unsupported, _host}), do: true
+  defp utf8_unsupported?(_reason), do: false
 
   # RFC 5321 §5.1: each address of the host in turn, IPv4 first, until
   # one can be reached. An SMTP reply, even a refusal, ends the host.

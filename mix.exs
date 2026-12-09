@@ -54,7 +54,8 @@ defmodule FeatherMail.MixProject do
         "🧠 Concepts": [
           "guides/concepts/adapters.md",
           "guides/concepts/transformers.md",
-          "guides/concepts/mail_queue.md"
+          "guides/concepts/mail_queue.md",
+          "guides/concepts/internationalized_email.md"
         ],
         "📦 Adapters · Authentication": [
           "guides/adapters/authentication/encrypted_provisioned_password.md",
@@ -110,7 +111,8 @@ defmodule FeatherMail.MixProject do
           Feather.MailQueue.Supervisor,
           Feather.Delivery,
           Feather.DNS,
-          Feather.DMARC
+          Feather.DMARC,
+          Feather.Address
         ],
         "🧩 Adapter Behavior": [
           FeatherAdapters.Adapter
@@ -173,6 +175,7 @@ defmodule FeatherMail.MixProject do
       {:gen_smtp, "1.3.1-1", hex: :gen_smtp_patched},
       {:iconv, "~> 1.0"},
       {:domainatrex, "~> 3.2"},
+      {:idna, "~> 8.0"},
       {:req, "~> 0.5"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false, warn_if_outdated: true},
       {:file_system, "~> 1.1"}

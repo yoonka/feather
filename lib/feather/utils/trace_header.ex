@@ -45,14 +45,19 @@ defmodule Feather.Utils.TraceHeader do
   end
 
   @doc """
-  Returns the RFC 3848 protocol keyword for a session.
+  Returns the RFC 3848 protocol keyword for a session. A transaction
+  with a non-ASCII envelope address uses the `UTF8SMTP` family
+  (RFC 6531 §3.7.3). That goes by the address, as gen_smtp does not say
+  whether the client gave the `SMTPUTF8` parameter.
   """
-  @spec protocol(boolean(), boolean(), boolean()) :: String.t()
-  def protocol(false = _esmtp?, _tls?, _auth?), do: "SMTP"
-  def protocol(true, false, false), do: "ESMTP"
-  def protocol(true, false, true), do: "ESMTPA"
-  def protocol(true, true, false), do: "ESMTPS"
-  def protocol(true, true, true), do: "ESMTPSA"
+  @spec protocol(boolean(), boolean(), boolean(), boolean()) :: String.t()
+  def protocol(esmtp?, tls?, auth?, utf8? \\ false)
+  def protocol(false = _esmtp?, _tls?, _auth?, _utf8?), do: "SMTP"
+
+  def protocol(true, tls?, auth?, utf8?) do
+    base = if utf8?, do: "UTF8SMTP", else: "ESMTP"
+    base <> if(tls?, do: "S", else: "") <> if(auth?, do: "A", else: "")
+  end
 
   @doc """
   Generates a message identifier for the `id` clause.
