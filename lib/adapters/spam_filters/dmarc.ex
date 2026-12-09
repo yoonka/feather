@@ -28,6 +28,11 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
       (see `FeatherAdapters.SpamFilters.Action`). Default: `:reject`.
     * `:on_defer` — action policy when the lookup of the policy record
       errors. Default: `:pass`.
+    * `:trusted_arc_sealers` — domains whose ARC seal you trust. Default
+      `[]`. A failure is waived when a valid ARC chain shows one of them
+      recorded `dmarc=pass` for the same From domain (see
+      `Feather.ARC.trusted_dmarc_pass/3`). List only intermediaries you
+      know: a trusted sealer can make any message it handled pass.
 
   ## Verdict mapping
 
@@ -39,11 +44,17 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
       `{:spam, score, [:dmarc_fail, :bad_from]}`.
     * No DMARC record published → `:skip`.
     * SPF aligned OR DKIM aligned → `{:ham, 0.0, [:dmarc_pass]}`.
+    * Unaligned, but a trusted ARC sealer recorded a pass →
+      `{:ham, 0.0, [:dmarc_fail, :arc_override]}`. The chain comes from
+      `meta[:arc]` (`FeatherAdapters.AuthResults.ARC`), or is validated
+      here.
     * Both unaligned/fail, policy `p=none` → `{:ham, score, [:dmarc_fail, :p_none]}`.
     * Both unaligned/fail, policy `p=quarantine` → `{:spam, score, …}`.
     * Both unaligned/fail, policy `p=reject` → `{:spam, score, …}`.
     * As the last two, but the DKIM key of an aligned signature could not
-      be looked up, or SPF had a temporary error for an aligned domain → `{:defer, score, [:dmarc_temperror, …]}`: as
+      be looked up, or SPF had a temporary error for an aligned domain, or a
+      key of an ARC chain that might waive the failure was missing for the
+      same reason → `{:defer, score, [:dmarc_temperror, …]}`: as
       `:on_spam` says, but a rejection is temporary (451), since the
       check may pass on the next try. `:on_defer` does not apply:
       with `:pass`, a forger could pick a subdomain whose DNS is broken.
@@ -76,7 +87,7 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
 
   use FeatherAdapters.SpamFilters
 
-  alias Feather.{DMARC, Logger}
+  alias Feather.{ARC, DMARC, Logger}
 
   @default_scores %{none: 0.0, quarantine: 6.0, reject: 10.0}
   @default_timeout 3_000
@@ -89,6 +100,7 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
       scores: Map.merge(@default_scores, Keyword.get(opts, :scores, %{})),
       timeout: Keyword.get(opts, :timeout, @default_timeout),
       lookup: Keyword.get(opts, :lookup, &lookup_dmarc/2),
+      trusted_arc_sealers: Keyword.get(opts, :trusted_arc_sealers, []),
       dkim_opts:
         [timeout: Keyword.get(opts, :timeout, @default_timeout)] ++
           Keyword.take(opts, [:resolver, :now])
@@ -110,10 +122,16 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
              :fail <- dkim_alignment(rfc822, from_domain, policy.adkim, state.dkim_opts),
              do: spf
 
+      override =
+        if alignment == :pass, do: :error, else: arc_override(rfc822, meta, from_domain, state)
+
       verdict =
         cond do
           alignment == :pass ->
             {:ham, 0.0, [:dmarc_pass]}
+
+          match?({:ok, _}, override) ->
+            {:ham, 0.0, [:dmarc_fail, :arc_override]}
 
           state.mode == :report_only ->
             {:ham, Map.get(state.scores, policy.p, 0.0),
@@ -126,7 +144,7 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
           policy.p == :none ->
             {:ham, Map.get(state.scores, :none, 0.0), [:dmarc_fail, :p_none]}
 
-          policy.p in [:quarantine, :reject] and alignment == :temperror ->
+          policy.p in [:quarantine, :reject] and :temperror in [alignment, override] ->
             {:defer, Map.get(state.scores, policy.p, 0.0),
              [:dmarc_temperror, policy_tag(policy.p)]}
 
@@ -155,6 +173,13 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
         Logger.debug("DMARC: lookup error #{inspect(reason)}")
         {:defer, state}
     end
+  end
+
+  defp arc_override(_rfc822, _meta, _from_domain, %{trusted_arc_sealers: []}), do: :error
+
+  defp arc_override(rfc822, meta, from_domain, state) do
+    chain = meta[:arc] || ARC.verify(rfc822, state.dkim_opts)
+    ARC.trusted_dmarc_pass(chain, state.trusted_arc_sealers, from_domain)
   end
 
   # RFC 7489 §6.6.1: no single domain to evaluate, so nothing can pass.

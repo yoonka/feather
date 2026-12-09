@@ -19,7 +19,8 @@ defmodule Feather.ARC do
   §5.1 and adds the next ARC Set.
 
   Every failure is permanent (§5.2.1): a DNS failure while fetching a
-  key fails the chain, it is not a temporary error. A failed chain must
+  key fails the chain, it is not a temporary error (though the result says
+  that this is why, see `Feather.ARC.Result`). A failed chain must
   be treated like no chain at all (§5.2); a passing one tells the
   receiver which intermediaries vouch for which results, and whether to
   trust them is local policy.
@@ -74,6 +75,70 @@ defmodule Feather.ARC do
         {:ok, by_instance} -> validate(message, by_instance, opts)
         {:error, reason} -> fail(reason, [])
       end
+    end
+  end
+
+  # ---- Trusted sealers -------------------------------------------------------
+
+  @doc """
+  Finds a trusted intermediary's word that the message passed DMARC.
+
+  Returns `{:ok, set}` for the newest `Feather.ARC.Set` that:
+
+    * belongs to a chain that validated (`result: :pass`),
+    * was sealed by a domain in `trusted_sealers`, or a subdomain of one,
+    * still signs this message: its ARC-Message-Signature verifies, and
+      covers the From field and the whole body. A seal only covers ARC
+      fields, so a set can be copied onto any other message, and the
+      chain continued from there;
+    * records one DMARC result in its AAR: `dmarc=pass`, with
+      `header.from` equal to `from_domain`.
+
+  So the trusted sealer is the one that handed the message over, or else
+  nothing it signed was changed after it.
+
+  Returns `:temperror` when there is none, but a DNS failure kept some
+  set that records such a result from being checked: it may count on
+  another try. Nothing vouches for that set yet.
+
+  Otherwise `:error`. RFC 8617 leaves what to do with this to local
+  policy (§7.2); the DMARC adapters use it to waive a failure
+  (`:trusted_arc_sealers`).
+  """
+  @spec trusted_dmarc_pass(Result.t() | nil, [String.t()], String.t()) ::
+          {:ok, Set.t()} | :temperror | :error
+  def trusted_dmarc_pass(%Result{} = chain, [_ | _] = trusted, from_domain) do
+    from_domain = String.downcase(from_domain)
+    trusted = Enum.map(trusted, &(&1 |> String.downcase() |> String.trim_trailing(".")))
+
+    candidates =
+      chain.sets
+      |> Enum.reverse()
+      |> Enum.filter(fn set ->
+        signs_whole_message?(set) and trusted_sealer?(set.seal_domain, trusted) and
+          dmarc_pass?(set, from_domain)
+      end)
+
+    verified? = fn set -> chain.result == :pass and set.instance >= chain.oldest_pass end
+
+    cond do
+      set = Enum.find(candidates, verified?) -> {:ok, set}
+      chain.temperror and candidates != [] -> :temperror
+      true -> :error
+    end
+  end
+
+  def trusted_dmarc_pass(_result, _trusted, _from_domain), do: :error
+
+  defp trusted_sealer?(domain, trusted),
+    do: Enum.any?(trusted, &(domain == &1 or String.ends_with?(domain, "." <> &1)))
+
+  defp signs_whole_message?(%Set{ams: ams}), do: is_nil(ams.length) and "from" in ams.headers
+
+  defp dmarc_pass?(set, from_domain) do
+    case for {"dmarc", _, _} = result <- Set.results(set), do: result do
+      [{"dmarc", "pass", %{"header.from" => from}}] -> String.downcase(from) == from_domain
+      _ -> false
     end
   end
 
@@ -490,10 +555,13 @@ defmodule Feather.ARC do
         # so that a broken chain does not cost a key lookup for every set.
         case Enum.find_value(Enum.reverse(sets), &seal_failure(&1, sets, opts)) do
           nil ->
+            {oldest_pass, temperror?} = oldest_pass(message, sets, now, opts)
+
             %Result{
               result: :pass,
               instance: latest.instance,
-              oldest_pass: oldest_pass(message, sets, now, opts),
+              oldest_pass: oldest_pass,
+              temperror: temperror?,
               sets: sets
             }
 
@@ -507,15 +575,15 @@ defmodule Feather.ARC do
   end
 
   # §5.2 step 5: the lowest instance from which every AMS up to N-1
-  # still validates, or 0 when all do.
+  # still validates, or 0 when all do; and whether a DNS failure ended it.
   defp oldest_pass(message, sets, now, opts) do
     sets
     |> Enum.reverse()
     |> tl()
-    |> Enum.find_value(0, fn set ->
+    |> Enum.find_value({0, false}, fn set ->
       case verify_ams(message, set, now, opts) do
         :ok -> nil
-        {:error, _} -> set.instance + 1
+        {:error, reason} -> {set.instance + 1, reason == :temperror}
       end
     end)
   end
@@ -532,9 +600,14 @@ defmodule Feather.ARC do
       result: :fail,
       reason: reason,
       instance: if(sets == [], do: nil, else: List.last(sets).instance),
+      temperror: temperror?(reason),
       sets: sets
     }
   end
+
+  defp temperror?({:ams_invalid, :temperror}), do: true
+  defp temperror?({:seal_invalid, _instance, :temperror}), do: true
+  defp temperror?(_reason), do: false
 
   # ---- ARC-Message-Signature ------------------------------------------------
 

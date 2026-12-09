@@ -109,9 +109,57 @@ The adapter never rejects mail. The chain, including who sealed each set
 and what results they recorded, is on `meta[:arc]`
 (`Feather.ARC.Result`) for later adapters to use.
 
-> Feather records the ARC result but does not yet act on it: a DMARC
-> failure is not overridden when a trusted forwarder's chain passes.
-> That is planned as a DMARC option listing the sealers you trust.
+### Waive DMARC failures for forwarders you trust
+
+On its own, the `arc=` result changes nothing: a message that fails
+DMARC still fails. To accept mail that a forwarder you know vouches for,
+list its sealing domain in `:trusted_arc_sealers` on the DMARC adapter:
+
+```elixir
+{FeatherAdapters.AuthResults.ARC, []},
+{FeatherAdapters.AuthResults.DMARC,
+ on_fail: :reject,
+ trusted_arc_sealers: ["google.com", "lists.example.org"]}
+```
+
+A DMARC failure is then waived when **all** of these hold:
+
+- the ARC chain validates (`arc=pass`);
+- one of its sets was sealed by a listed domain, or a subdomain of one;
+- that set's own message signature still verifies, so the trusted sealer
+  handed the message over, or no later hop changed it. Seals alone don't
+  show that: they only cover ARC fields, and a set can be copied onto
+  another message;
+- that set's `ARC-Authentication-Results` records `dmarc=pass`, and no
+  other DMARC result, with the same `header.from` as the message's
+  `From:` domain.
+
+The result is still recorded as `dmarc=fail`, because that is what DMARC
+found here, with the reason:
+
+```
+dmarc=fail reason="trusted ARC sealer lists.example.org (i=1) recorded dmarc=pass"
+	header.from=bank.example
+```
+
+If one of the chain's keys can't be looked up, a message that could
+otherwise be waived gets a `451` instead of a rejection, so the sender
+tries again.
+
+When the failure is waived, `on_fail: :reject` does not reject it, and `meta[:dmarc_override]` holds
+the set relied on. `FeatherAdapters.SpamFilters.DMARC` takes the same
+option and returns ham tagged `:arc_override` instead of a spam verdict.
+
+Keep `AuthResults.ARC` before DMARC, so the chain is validated once.
+Without it, the DMARC adapter validates the chain itself, and only when
+DMARC fails.
+
+> Only list intermediaries you know and that check mail properly: a
+> trusted sealer can make any message it handled pass your DMARC check.
+> Large mailbox providers whose users forward mail to you (Gmail seals
+> as `google.com`) and your own mailing list servers are the usual
+> choices. A provider's sealing domain is the `d=` of the `ARC-Seal` it
+> adds; check a forwarded message to be sure.
 
 ---
 

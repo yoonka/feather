@@ -36,8 +36,8 @@ defmodule FeatherAdapters.AuthResults.ARC do
 
   The `Feather.ARC.Result`, with every `Feather.ARC.Set` (who sealed
   it, and the authentication results it recorded). Later stages can use
-  it for local policy, such as accepting a DMARC failure when a trusted
-  intermediary recorded a DMARC pass.
+  it for local policy: the DMARC adapters' `:trusted_arc_sealers` option
+  waives a DMARC failure when a trusted intermediary recorded a pass.
   `FeatherAdapters.Transformers.ARCSealer` reads it to add the next set
   without validating the chain a second time.
 
