@@ -51,7 +51,7 @@ Example configuration:
 2️⃣ Group recipients by domain.  
 3️⃣ For each domain:
   - Perform MX lookup.
-  - Select highest-priority MX server.
+  - Try the MX hosts by preference, and each host's addresses IPv4 first.
   - Deliver message to all recipients at that domain via a single SMTP connection.
 4️⃣ If any delivery fails, the session is halted.
 
@@ -59,13 +59,18 @@ Example configuration:
 
 ## MX Lookup
 
-- The adapter uses native DNS resolution (`:inet_res.lookup/3`).
-- MX records are sorted by priority automatically.
-- If no MX records exist, delivery fails with:
+- Lookups go through `Feather.DNS`, which caches answers, negative ones
+  included (RFC 2308).
+- MX records are tried by preference; equal preferences in random order.
+- A domain without MX records is delivered to its own address (implicit
+  MX). A domain with MX records never is, even when every MX fails.
+- A null MX (RFC 7505) fails permanently:
 
 ```
-451 4.4.1 Could not deliver to remote: :no_mx_records
+556 5.1.10 Domain example.com accepts no mail (null MX)
 ```
+
+- Each MX host's IPv4 addresses are tried first, then its IPv6 ones.
 
 ---
 
