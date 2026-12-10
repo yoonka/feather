@@ -58,6 +58,48 @@ defmodule FeatherAdapters.AuthResults do
   end
 
   @doc """
+  Renders `entries` as an RFC 8601 `authres-payload`: the
+  `authserv_id`, then one `method=result property=value ...` per entry,
+  folded one per line. With no entries the payload is
+  `"authserv_id; none"` (RFC 8601 §2.2).
+
+  The `Authentication-Results:` header
+  (`FeatherAdapters.Transformers.AuthenticationResults`) and the ARC
+  `ARC-Authentication-Results:` header (`Feather.ARC.seal/2`) are both
+  built from this, so they always say the same thing.
+
+      payload("mx.example.com", [%{method: :spf, result: :pass, properties: [{"smtp.mailfrom", "a@b.org"}]}])
+      #=> "mx.example.com;\r\n\tspf=pass smtp.mailfrom=a@b.org"
+  """
+  @spec payload(String.t(), [entry()]) :: String.t()
+  def payload(authserv_id, []), do: "#{authserv_id}; none"
+
+  def payload(authserv_id, entries) do
+    "#{authserv_id};\r\n\t" <> Enum.map_join(entries, ";\r\n\t", &render_entry/1)
+  end
+
+  defp render_entry(%{method: method, result: result, properties: properties}) do
+    Enum.map_join([{"#{method}", result} | properties], " ", fn {k, v} ->
+      "#{k}=#{quote_if_needed(v)}"
+    end)
+  end
+
+  defp quote_if_needed(v) do
+    # Values come from remote input (envelope sender, HELO, SPF exp=
+    # text). A CR or LF reaching the header block would end the field and
+    # let that input inject headers of its own, so collapse them.
+    str = v |> to_string() |> String.replace(~r/[\r\n]+/, " ") |> String.trim()
+
+    # An RFC 8601 value is an RFC 2045 token (so no ":", "/" or "=") or
+    # quoted; "@" may stand in an address.
+    if Regex.match?(~r/\A[A-Za-z0-9._@+-]+\z/, str) do
+      str
+    else
+      "\"" <> String.replace(str, ~r/(["\\])/, "\\\\\\1") <> "\""
+    end
+  end
+
+  @doc """
   Apply the `:on_fail` / `:on_temperror` policy from `opts` against a
   result. Returns `:cont` to continue or `{:halt, reason}`.
   """

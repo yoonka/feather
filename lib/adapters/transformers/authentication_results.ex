@@ -47,6 +47,7 @@ defmodule FeatherAdapters.Transformers.AuthenticationResults do
   """
 
   alias Feather.Logger
+  alias FeatherAdapters.AuthResults
 
   @spec transform_data(binary(), map(), any(), keyword()) :: {binary(), map()}
   def transform_data(raw, meta, _state, opts) do
@@ -74,42 +75,8 @@ defmodule FeatherAdapters.Transformers.AuthenticationResults do
     |> IO.iodata_to_binary()
   end
 
-  defp build_auth_results(authserv_id, entries) do
-    methods =
-      entries
-      |> Enum.map(&render_method/1)
-      |> Enum.join(";\r\n\t")
-
-    "Authentication-Results: #{authserv_id};\r\n\t#{methods}\r\n"
-  end
-
-  defp render_method(%{method: method, result: result, properties: properties}) do
-    base = "#{method}=#{result}"
-
-    case properties do
-      [] -> base
-      props ->
-        rendered =
-          props
-          |> Enum.map(fn {k, v} -> "#{k}=#{quote_if_needed(v)}" end)
-          |> Enum.join(" ")
-
-        base <> " " <> rendered
-    end
-  end
-
-  defp quote_if_needed(v) do
-    str = v |> to_string() |> unfold()
-
-    # An RFC 8601 value is an RFC 2045 token (so no ":", "/" or "=") or
-    # quoted; "@" may stand in an address.
-    if Regex.match?(~r/\A[A-Za-z0-9._@+-]+\z/, str) do
-      str
-    else
-      escaped = String.replace(str, ~r/(["\\])/, "\\\\\\1")
-      "\"" <> escaped <> "\""
-    end
-  end
+  defp build_auth_results(authserv_id, entries),
+    do: "Authentication-Results: " <> AuthResults.payload(authserv_id, entries) <> "\r\n"
 
   # Header values are assembled from remote-controlled input (envelope sender,
   # HELO, and the verifier's explanation — which can carry an SPF `exp=` string

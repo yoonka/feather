@@ -93,10 +93,12 @@ defmodule FeatherMail.MixProject do
           "guides/adapters/spam_filters/quarantine.md"
         ],
         "🪄 Adapters · Transformers": [
-          "guides/adapters/transformers/return_path_injector.md"
+          "guides/adapters/transformers/return_path_injector.md",
+          "guides/adapters/transformers/arc_sealer.md"
         ],
         Tutorials: [
-          "guides/how_to/set_up_msa.md"
+          "guides/how_to/set_up_msa.md",
+          "guides/how_to/set_up_arc.md"
         ]
       ],
       groups_for_modules: [
@@ -162,6 +164,7 @@ defmodule FeatherMail.MixProject do
           Feather.DKIM.Result,
           Feather.DKIM.Signature,
           Feather.DKIM.TagList,
+          FeatherAdapters.Transformers.ARCSealer,
           FeatherAdapters.OpenDKIMTestmsg
         ],
         "🛡️ Spam Filters": [

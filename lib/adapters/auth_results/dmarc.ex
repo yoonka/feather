@@ -28,15 +28,44 @@ defmodule FeatherAdapters.AuthResults.DMARC do
       second case `on_fail: :reject` gives a 451 even with
       `:pass_through`, or a forger could get past it by naming a
       subdomain whose DNS is broken.
+    * `:trusted_arc_sealers` — domains whose ARC seal you trust, e.g.
+      `["google.com", "lists.example.org"]`. Default `[]`: no override.
+      See *Trusted ARC sealers* below.
 
   ## Recorded properties
 
     * `header.from` — the From header domain.
+    * `reason` — on a failure waived for a trusted ARC sealer.
+
+  ## Trusted ARC sealers
+
+  Forwarding and mailing lists break SPF and often DKIM, so legitimate
+  mail fails DMARC. When it does, and the message carries a valid ARC
+  chain (RFC 8617) in which a sealer you trust recorded `dmarc=pass` for
+  the same From domain, and nothing it signed was changed since, the failure is waived: `on_fail: :reject` does
+  not reject it. The result is still recorded as `dmarc=fail`, which is
+  what DMARC found, with the sealer named:
+
+      dmarc=fail reason="trusted ARC sealer lists.example.org (i=1) recorded dmarc=pass"
+        header.from=example.com
+
+  and `meta[:dmarc_override]` holds the `Feather.ARC.Set` relied on. See
+  `Feather.ARC.trusted_dmarc_pass/3` for the exact rule.
+
+  The chain comes from `meta[:arc]`: place
+  `FeatherAdapters.AuthResults.ARC` before this adapter. Without it the
+  chain is validated here, only when DMARC fails.
+
+  When a key of the chain could not be looked up, and the failure might
+  otherwise be waived, `on_fail: :reject` gives a 451.
+
+  List only intermediaries you know: a trusted sealer can make any
+  message it handled pass your DMARC check.
   """
 
   @behaviour FeatherAdapters.Adapter
 
-  alias Feather.{DMARC, Logger}
+  alias Feather.{ARC, DMARC, Logger}
   alias FeatherAdapters.AuthResults
 
   @default_timeout 3_000
@@ -46,7 +75,11 @@ defmodule FeatherAdapters.AuthResults.DMARC do
     %{
       timeout: Keyword.get(opts, :timeout, @default_timeout),
       policy_override: Keyword.get(opts, :policy_override),
+      trusted_arc_sealers: Keyword.get(opts, :trusted_arc_sealers, []),
       lookup: Keyword.get(opts, :lookup, &lookup_dmarc/2),
+      arc_opts:
+        [timeout: Keyword.get(opts, :timeout, @default_timeout)] ++
+          Keyword.take(opts, [:resolver]),
       opts: opts
     }
   end
@@ -56,7 +89,9 @@ defmodule FeatherAdapters.AuthResults.DMARC do
     with {:ok, from_domain} <- DMARC.from_domain(rfc822),
          {:ok, record} <- state.lookup.(from_domain, state.timeout) do
       policy = parse_record(record)
-      policy = if state.policy_override, do: Map.put(policy, :p, state.policy_override), else: policy
+
+      policy =
+        if state.policy_override, do: Map.put(policy, :p, state.policy_override), else: policy
 
       # :pass, :temperror or :fail
       result =
@@ -64,12 +99,28 @@ defmodule FeatherAdapters.AuthResults.DMARC do
              :fail <- dkim_alignment(meta, from_domain, policy.adkim),
              do: spf
 
-      meta = AuthResults.record(meta, :dmarc, result, [{"header.from", from_domain}])
+      override =
+        if result == :pass, do: :error, else: arc_override(rfc822, meta, from_domain, state)
+
+      properties =
+        case override do
+          {:ok, set} -> [{"reason", override_reason(set)}, {"header.from", from_domain}]
+          _ -> [{"header.from", from_domain}]
+        end
+
+      meta = AuthResults.record(meta, :dmarc, result, properties)
       AuthResults.log(:dmarc, result, meta)
 
-      case policy.p == :reject and enforce(result, state.opts) do
-        {:halt, reason} -> {:halt, reason, state}
-        _ -> {:ok, meta, state}
+      case override do
+        {:ok, set} ->
+          Logger.info("AuthResults.DMARC: #{from_domain} failed; waived, #{override_reason(set)}")
+          {:ok, Map.put(meta, :dmarc_override, set), state}
+
+        _ ->
+          case policy.p == :reject and enforce(result, override, state.opts) do
+            {:halt, reason} -> {:halt, reason, state}
+            _ -> {:ok, meta, state}
+          end
       end
     else
       {:error, :no_from} ->
@@ -106,13 +157,31 @@ defmodule FeatherAdapters.AuthResults.DMARC do
   def format_reason(reason), do: AuthResults.format_reason(reason) || inspect(reason)
 
   # A rejection must not be for good when the message may yet pass.
-  defp enforce(:temperror, opts) do
+  # :error is no override, :temperror one that could not be checked.
+  defp enforce(:temperror, _override, opts) do
     with :cont <- AuthResults.apply_policy(:dmarc, :temperror, opts),
          {:halt, _} <- AuthResults.apply_policy(:dmarc, :fail, opts),
          do: {:halt, {:auth_deferred, :dmarc}}
   end
 
-  defp enforce(result, opts), do: AuthResults.apply_policy(:dmarc, result, opts)
+  defp enforce(result, :temperror, opts) do
+    with {:halt, _} <- AuthResults.apply_policy(:dmarc, result, opts),
+         do: {:halt, {:auth_deferred, :dmarc}}
+  end
+
+  defp enforce(result, :error, opts), do: AuthResults.apply_policy(:dmarc, result, opts)
+
+  # ---- Trusted ARC sealers -------------------------------------------------
+
+  defp arc_override(_rfc822, _meta, _from_domain, %{trusted_arc_sealers: []}), do: :error
+
+  defp arc_override(rfc822, meta, from_domain, state) do
+    chain = meta[:arc] || ARC.verify(rfc822, state.arc_opts)
+    ARC.trusted_dmarc_pass(chain, state.trusted_arc_sealers, from_domain)
+  end
+
+  defp override_reason(set),
+    do: "trusted ARC sealer #{set.seal_domain} (i=#{set.instance}) recorded dmarc=pass"
 
   # ---- DMARC record lookup -------------------------------------------------
 
