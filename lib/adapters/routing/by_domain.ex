@@ -23,6 +23,8 @@ defmodule FeatherAdapters.Routing.ByDomain do
 
     * `:routes` - a map of domain names to delivery adapter modules.
       You may also provide a `:default` key to handle unmatched domains.
+      Without it, a recipient in an unmatched domain fails permanently
+      (`550 5.4.4`); the other recipients are still delivered.
 
   ## Example
 
@@ -54,14 +56,13 @@ defmodule FeatherAdapters.Routing.ByDomain do
   end
 
   @impl true
-  def deliver(message,  meta, %{routes: routes} = state) do
-
+  def deliver(message, meta, %{routes: routes} = state) do
     recipients = Map.get(meta, :to, [])
     from = Map.get(meta, :from)
+
     grouped =
       Enum.group_by(recipients, fn email ->
-        [_user, domain] = String.split(email, "@")
-        Map.get(routes, domain, Map.get(routes, :default))
+        route_for(email, routes)
       end)
 
     # For each adapter, call its deliver/3 method. The route's meta carries the
@@ -75,26 +76,40 @@ defmodule FeatherAdapters.Routing.ByDomain do
     # are reported together, so a retry does not repeat the routes that
     # delivered.
     failures =
-      Enum.flat_map(grouped, fn {{adapter_mod, opts}, rcpts} ->
-        route_meta = Map.merge(meta, %{from: from, to: rcpts})
-        route_state = adapter_mod.init_session(opts)
+      Enum.flat_map(grouped, fn
+        {nil, rcpts} ->
+          Enum.map(rcpts, &{&1, "550 5.4.4 No route to <#{&1}>"})
 
-        case adapter_mod.deliver(message, route_meta, route_state) do
-          {:ok, _meta, _state} ->
-            []
+        {{adapter_mod, opts}, rcpts} ->
+          route_meta = Map.merge(meta, %{from: from, to: rcpts})
+          route_state = adapter_mod.init_session(opts)
 
-          {:halt, {:failed_recipients, failures}, _state} ->
-            failures
+          case adapter_mod.deliver(message, route_meta, route_state) do
+            {:ok, _meta, _state} ->
+              []
 
-          {:halt, reason, _state} ->
-            reply = FeatherAdapters.Adapter.reply(adapter_mod, reason)
-            Enum.map(rcpts, &{&1, reply})
-        end
+            {:halt, {:failed_recipients, failures}, _state} ->
+              failures
+
+            {:halt, reason, _state} ->
+              reply = FeatherAdapters.Adapter.reply(adapter_mod, reason)
+              Enum.map(rcpts, &{&1, reply})
+          end
       end)
 
     case failures do
       [] -> {:ok, meta, state}
       failures -> {:halt, {:failed_recipients, failures}, state}
+    end
+  end
+
+  # nil when no route takes the address. One without a domain (RFC 5321
+  # allows <postmaster>) goes to :default; one with several @ is malformed.
+  defp route_for(email, routes) do
+    case String.split(email, "@") do
+      [_user, domain] -> Map.get(routes, domain, Map.get(routes, :default))
+      [_user] -> Map.get(routes, :default)
+      _ -> nil
     end
   end
 
