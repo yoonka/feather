@@ -1,25 +1,36 @@
 defmodule FeatherAdapters.Transformers.DKIMSigner do
   @moduledoc """
-  Signs outgoing emails with DKIM using gen_smtp's mimemail encoder.
-    This transformer should be applied to your forwarder adapter.
+  Signs outgoing messages with DKIM (RFC 6376), using `Feather.DKIM`.
+  Apply it to the delivery adapter that sends mail out.
+
+  The message itself is not changed: a `DKIM-Signature:` field is added
+  at the top and nothing else is re-encoded, so signatures already on
+  the message (the author's, when Feather relays or forwards) stay
+  valid.
 
   ## Options
 
-    * `:selector` — DKIM selector (the `s=` tag), e.g. `"mail"` for `mail._domainkey.example.com`
+    * `:selector` — DKIM selector (the `s=` tag), e.g. `"mail"` for
+      `mail._domainkey.example.com`
     * `:domain` — signing domain (the `d=` tag)
-    * `:private_key` — path to PEM private key file
-    * `:algorithm` — `:rsa_sha256` (default) or `:ed25519_sha256` (OTP 24.1+)
-    * `:encrypted` — `{password}` if key is encrypted (optional)
+    * `:private_key` — path to the PEM private key: RSA (PKCS#1 or
+      PKCS#8) or Ed25519 (PKCS#8). The key type decides the algorithm
+    * `:algorithm` — `:rsa_sha256` or `:ed25519_sha256`. Optional; when
+      given it must match the key, as a check on the configuration
+    * `:encrypted` — passphrase of an encrypted key (optional)
+    * `:canonicalization` — `{header, body}`, each `:simple` or
+      `:relaxed`. Default: `{:relaxed, :relaxed}`
+    * `:headers` — header names to sign. Default: the RFC 6376 §5.4.1
+      list (see `Feather.DKIM.sign/2`)
 
   ## DNS Setup
 
-  Create TXT record at `{selector}._domainkey.{domain}`:
+  Create a TXT record at `{selector}._domainkey.{domain}`. For a key
+  file, `Feather.DKIM.Key.record/1` prints the value:
 
-      ; RSA
-      v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBA...
-
-      ; Ed25519
-      v=DKIM1; k=ed25519; p=...
+      {:ok, key} = Feather.DKIM.Key.load_private(File.read!("/etc/feather/dkim/private.pem"))
+      Feather.DKIM.Key.record(key)
+      #=> "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA..."
 
   ## Example
 
@@ -30,69 +41,82 @@ defmodule FeatherAdapters.Transformers.DKIMSigner do
 
   ## Notes
 
-  This transformer re-encodes the message using `:mimemail.encode/2` with DKIM options.
-  It should be placed late in the pipeline, after any body modifications.
+  Place it after every transformer that changes the message, since a
+  later change would break the signature. When signing fails (key
+  unreadable, message without `From:`), the error is logged and the
+  message is sent unsigned.
   """
 
+  alias Feather.DKIM
+  alias Feather.DKIM.{Crypto, Key}
   alias Feather.Logger
 
   # ---------- Public entry ----------
 
   def transform_data(raw, meta, _state, opts) do
-    selector  = Keyword.fetch!(opts, :selector)
-    domain    = Keyword.fetch!(opts, :domain)
-    key_path  = Keyword.fetch!(opts, :private_key)
-    algorithm = Keyword.get(opts, :algorithm, :rsa_sha256)
-    encrypted = opts |> Keyword.get(:encrypted) |> Feather.Secret.reveal()
+    key_path = Keyword.fetch!(opts, :private_key)
 
-    with {:ok, pem} <- File.read(key_path) do
-      dkim_opts = build_dkim_opts(selector, domain, pem, algorithm, encrypted)
-      signed = sign_message(raw, dkim_opts)
+    with {:ok, key} <- load_key(key_path, Keyword.get(opts, :encrypted)),
+         :ok <- check_algorithm(Keyword.get(opts, :algorithm), key),
+         {:ok, signed} <- DKIM.sign(raw, sign_opts(opts, key)) do
       {signed, meta}
     else
       {:error, reason} ->
-        Logger.error("DKIM: Failed to read private key #{key_path}: #{inspect(reason)}")
+        not_signing(key_path, describe(reason))
         {raw, meta}
     end
+  rescue
+    # Without the exception's message or stack trace: either may hold the
+    # key or the message.
+    e ->
+      not_signing(Keyword.get(opts, :private_key), "#{inspect(e.__struct__)} raised")
+      {raw, meta}
   end
 
-  # ---------- DKIM options ----------
-
-  defp build_dkim_opts(selector, domain, pem, algorithm, nil) do
-    base_opts(selector, domain, pem, algorithm)
+  defp not_signing(key_path, why) do
+    Logger.error("DKIM: not signing with #{key_path}: #{why}")
   end
 
-  defp build_dkim_opts(selector, domain, pem, algorithm, password) do
-    base_opts(selector, domain, pem, algorithm)
-    |> Keyword.put(:private_key, {:pem_encrypted, pem, password})
-  end
-
-  defp base_opts(selector, domain, pem, algorithm) do
-    opts = [
-      {:s, selector},
-      {:d, domain},
-      {:private_key, {:pem_plain, pem}}
-    ]
-
-    case algorithm do
-      :ed25519_sha256 ->
-        [{:a, :"ed25519-sha256"} | opts]
-
-      _ ->
-        opts
+  defp load_key(path, encrypted) do
+    with {:ok, pem} <- File.read(path),
+         {:error, _} <- Key.load_private(pem, password(encrypted)) do
+      {:error, :invalid_key}
     end
   end
 
-  # ---------- Core signing ----------
-
-  defp sign_message(raw, dkim_opts) do
-    try do
-      decoded = :mimemail.decode(raw)
-      :mimemail.encode(decoded, [dkim: dkim_opts])
-    catch
-      kind, reason ->
-        Logger.error("DKIM: Signing failed (#{kind}): #{inspect(reason)}")
-        raw
+  # The passphrase may arrive wrapped by Feather.Secret, as a string or
+  # charlist, or (as earlier docs showed) in a one-element tuple.
+  defp password(encrypted) do
+    case Feather.Secret.reveal(encrypted) do
+      {password} -> password
+      password -> password
     end
   end
+
+  defp check_algorithm(nil, _key), do: :ok
+
+  defp check_algorithm(algorithm, key) do
+    if Crypto.algorithm_for(key) == algorithm, do: :ok, else: {:error, :algorithm_mismatch}
+  end
+
+  defp sign_opts(opts, key) do
+    [
+      domain: Keyword.fetch!(opts, :domain),
+      selector: Keyword.fetch!(opts, :selector),
+      private_key: key
+    ] ++ Keyword.take(opts, [:canonicalization, :headers])
+  end
+
+  defp describe(:invalid_key), do: "the key could not be read (wrong passphrase or format?)"
+  defp describe(:algorithm_mismatch), do: ":algorithm does not match the key type"
+  defp describe(:no_from), do: "the message has no From field"
+
+  defp describe(reason) when is_atom(reason) do
+    case reason |> :file.format_error() |> to_string() do
+      "unknown POSIX error" <> _ -> inspect(reason)
+      text -> text
+    end
+  end
+
+  defp describe(reason), do: inspect(reason)
 end

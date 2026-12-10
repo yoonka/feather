@@ -61,8 +61,9 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
   @raw "From: a@sender.test\r\nSubject: hi\r\n\r\nbody\r\n"
 
   # A fake DNS: `zones` maps a domain to the MX lookup result, or to
-  # {:implicit, address_result} for a domain without MX records. Every
-  # lookup is reported to the test process.
+  # {:implicit, address_result} for a domain without MX records, and an
+  # MX host to {:host, address_result}. A host missing from `zones` resolves to itself when it is an address literal
+  # or "localhost". Every lookup is reported to the test process.
   defp dns(zones) do
     test = self()
 
@@ -72,9 +73,21 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
       case {type, Map.fetch(zones, domain)} do
         {:mx, {:ok, {:implicit, _}}} -> {:ok, []}
         {:mx, {:ok, result}} -> result
+        {:address, {:ok, {:implicit, :ok}}} -> {:ok, [{127, 0, 0, 1}]}
         {:address, {:ok, {:implicit, result}}} -> result
+        {:address, {:ok, {:host, result}}} -> result
+        {:address, :error} -> literal(domain)
         {_, :error} -> {:error, :nxdomain}
       end
+    end
+  end
+
+  defp literal("localhost"), do: {:ok, [{127, 0, 0, 1}]}
+
+  defp literal(name) do
+    case :inet.parse_strict_address(to_charlist(name)) do
+      {:ok, address} -> {:ok, [address]}
+      {:error, _} -> {:error, :nxdomain}
     end
   end
 
@@ -137,7 +150,7 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
     test "a domain with MX records is never resolved to its address records" do
       dns = dns(%{"example.org" => {:ok, [{10, "mx1"}]}})
       assert {:ok, _} = MXDelivery.resolve("example.org", dns)
-      refute_received {:dns, :address, _}
+      refute_received {:dns, :address, "example.org"}
     end
 
     test "a non-existent domain is a permanent error" do
@@ -152,6 +165,11 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
     test "no MX and no address records is a permanent error" do
       dns = dns(%{"example.org" => {:implicit, {:error, :nxdomain}}})
       assert MXDelivery.resolve("example.org", dns) == {:error, {:no_address, "example.org"}}
+    end
+
+    test "a malformed domain is a permanent error, not a crash" do
+      domain = "x.a..example.com"
+      assert MXDelivery.resolve(domain) == {:error, {:nxdomain, domain}}
     end
 
     test "a DNS failure is a temporary error" do
@@ -193,7 +211,7 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
       assert_received {:received, "a@sender.test", ["a@ok.test"]}
       assert replies["bad@ok.test"] =~ ~r/\A550 5\.0\.0 /
       assert replies["x@nope.test"] =~ ~r/\A550 5\.1\.2 /
-      assert replies["y@null.test"] =~ ~r/\A550 5\.1\.10 /
+      assert replies["y@null.test"] =~ ~r/\A556 5\.1\.10 /
       assert replies["z@slow.test"] =~ ~r/\A451 4\.4\.3 /
 
       assert {:ok, _meta, _state} = deliver(["a@ok.test"], dns: dns, port: port)
@@ -209,7 +227,7 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
       # Both MX hosts were asked; the address records never were.
       assert_received :greylisted
       assert_received :greylisted
-      refute_received {:dns, :address, _}
+      refute_received {:dns, :address, "ok.test"}
     end
 
     test "only the recipients a host refused temporarily move on to the next MX" do
@@ -242,6 +260,59 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
 
       second = replies(deliver(["a@down.test"], dns: dns, port: port))
       assert second["a@down.test"] =~ "unreachable, will retry later"
+    end
+  end
+
+  describe "addresses of an MX host (RFC 5321 §5.1)" do
+    test "an address that cannot be reached moves on to the host's next one" do
+      port = start_receiver()
+
+      # The receiver listens on 127.0.0.1 only, so ::1 refuses.
+      dns =
+        dns(%{
+          "ok.test" => {:ok, [{10, "mx.ok.test"}]},
+          "mx.ok.test" => {:host, {:ok, [{0, 0, 0, 0, 0, 0, 0, 1}, {127, 0, 0, 1}]}}
+        })
+
+      assert {:ok, _meta, _state} = deliver(["a@ok.test"], dns: dns, port: port)
+      assert_received {:received, "a@sender.test", ["a@ok.test"]}
+    end
+
+    test "replies name the MX host, not the address" do
+      port = free_port()
+
+      dns =
+        dns(%{
+          "down.test" => {:ok, [{10, "mx.down.test"}]},
+          "mx.down.test" => {:host, {:ok, [{127, 0, 0, 1}]}}
+        })
+
+      reply = replies(deliver(["a@down.test"], dns: dns, port: port))["a@down.test"]
+      assert reply =~ ~r/\A451 4\.4\.1 Remote server mx\.down\.test /
+    end
+
+    test "an MX host without addresses is skipped for the next MX" do
+      port = start_receiver()
+
+      dns =
+        dns(%{
+          "ok.test" => {:ok, [{10, "gone.ok.test"}, {20, "127.0.0.1"}]},
+          "gone.ok.test" => {:host, {:error, :nxdomain}}
+        })
+
+      assert {:ok, _meta, _state} = deliver(["a@ok.test"], dns: dns, port: port)
+      assert_received {:received, "a@sender.test", ["a@ok.test"]}
+    end
+
+    test "without other MXs, it is a temporary failure" do
+      dns =
+        dns(%{
+          "ok.test" => {:ok, [{10, "gone.ok.test"}]},
+          "gone.ok.test" => {:host, {:error, :nxdomain}}
+        })
+
+      reply = replies(deliver(["a@ok.test"], dns: dns, port: free_port()))["a@ok.test"]
+      assert reply =~ ~r/\A451 4\.4\.3 No address found for mail server gone\.ok\.test/
     end
   end
 end

@@ -124,13 +124,19 @@ defmodule FeatherAdapters.SpamFilters.DNSBL do
     end
   end
 
+  # Through Feather.DNS, which caches listings and non-listings alike for
+  # as long as the zone's TTLs allow.
   defp lookup(label, zone, timeout) do
-    query = ~c"#{label}.#{zone}"
+    case Feather.DNS.lookup("#{label}.#{zone}", :a, timeout: timeout) do
+      {:ok, [_ | _]} ->
+        :listed
 
-    case :inet_res.resolve(query, :in, :a, timeout: timeout) do
-      {:ok, {:dns_rec, _, _, answers, _, _}} when answers != [] -> :listed
-      {:ok, _} -> :not_listed
-      {:error, :nxdomain} -> :not_listed
+      {:ok, []} ->
+        :not_listed
+
+      {:error, :nxdomain} ->
+        :not_listed
+
       {:error, reason} ->
         Logger.debug("DNSBL #{zone}: #{inspect(reason)}")
         :error
