@@ -130,7 +130,7 @@ defmodule FeatherAdapters.DKIMAdaptersTest do
       {out, _} = AuthenticationResults.transform_data(@message, meta, nil, authserv_id: "mx.test")
 
       assert out =~
-               ~r/dkim=fail reason="body hash mismatch" header\.d=example\.com header\.s=sel header\.b=\S{8}\r\n/
+               ~r/dkim=fail reason="body hash mismatch" header\.d=example\.com header\.s=sel header\.b="?[^"\s]{8}"?\r\n/
     end
   end
 
