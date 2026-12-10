@@ -18,6 +18,9 @@ defmodule FeatherAdapters.AuthResults.DMARC do
     * `:on_fail` — `:pass_through` (default) or `:reject`. Reject only
       fires when the verdict is `:fail` AND the published policy is
       `p=reject`. `p=quarantine` is recorded but does not reject.
+      `:reject` also refuses a message whose From names no single domain:
+      several From fields, addresses in different domains, or a malformed
+      address (RFC 7489 §6.6.1). These are recorded as `permerror`.
     * `:on_temperror` — `:pass_through` (default), `:tempfail`, or `:reject`.
 
   ## Recorded properties
@@ -27,7 +30,7 @@ defmodule FeatherAdapters.AuthResults.DMARC do
 
   @behaviour FeatherAdapters.Adapter
 
-  alias Feather.Logger
+  alias Feather.{DMARC, Logger}
   alias FeatherAdapters.AuthResults
 
   @default_timeout 3_000
@@ -43,8 +46,7 @@ defmodule FeatherAdapters.AuthResults.DMARC do
 
   @impl true
   def data(rfc822, meta, state) do
-    with from_header when is_binary(from_header) <- extract_from_header(rfc822),
-         {:ok, from_domain} <- extract_domain(from_header),
+    with {:ok, from_domain} <- DMARC.from_domain(rfc822),
          {:ok, record} <- lookup_dmarc(from_domain, state.timeout) do
       policy = parse_record(record)
       policy = if state.policy_override, do: Map.put(policy, :p, state.policy_override), else: policy
@@ -76,8 +78,17 @@ defmodule FeatherAdapters.AuthResults.DMARC do
           {:ok, meta, state}
       end
     else
-      :no_from ->
+      {:error, :no_from} ->
         {:ok, AuthResults.record(meta, :dmarc, :permerror, []), state}
+
+      {:error, reason} when reason in [:multiple_from, :bad_from] ->
+        meta = AuthResults.record(meta, :dmarc, :permerror, [])
+        AuthResults.log(:dmarc, :permerror, meta)
+
+        case AuthResults.apply_policy(:dmarc, :fail, state.opts) do
+          :cont -> {:ok, meta, state}
+          {:halt, halt_reason} -> {:halt, halt_reason, state}
+        end
 
       {:error, :no_dmarc} ->
         {:ok, AuthResults.record(meta, :dmarc, :none, []), state}
@@ -99,37 +110,6 @@ defmodule FeatherAdapters.AuthResults.DMARC do
 
   @impl true
   def format_reason(reason), do: AuthResults.format_reason(reason) || inspect(reason)
-
-  # ---- From header extraction ---------------------------------------------
-
-  defp extract_from_header(rfc822) do
-    {headers, _body} =
-      case :binary.split(rfc822, ["\r\n\r\n", "\n\n"]) do
-        [h, b] -> {h, b}
-        [h] -> {h, ""}
-      end
-
-    case Regex.run(~r/(?im)^from:[ \t]*(.*(?:\r?\n[ \t]+.*)*)/, headers) do
-      [_, value] -> value |> String.replace(~r/\r?\n[ \t]+/, " ") |> String.trim()
-      _ -> :no_from
-    end
-  end
-
-  defp extract_domain(header_value) do
-    case Regex.run(~r/<([^>]+)>|([^\s<>]+@[^\s<>]+)/, header_value) do
-      [_, "", addr] -> domain_of(addr)
-      [_, addr] -> domain_of(addr)
-      [_, addr, _] -> domain_of(addr)
-      _ -> {:error, :bad_from}
-    end
-  end
-
-  defp domain_of(addr) do
-    case String.split(addr, "@") do
-      [_, domain] when domain != "" -> {:ok, String.downcase(domain)}
-      _ -> {:error, :bad_from}
-    end
-  end
 
   # ---- DMARC record lookup -------------------------------------------------
 
@@ -186,7 +166,7 @@ defmodule FeatherAdapters.AuthResults.DMARC do
           nil -> false
           mailfrom ->
             case String.split(mailfrom, "@") do
-              [_, env_domain] -> domain_align?(env_domain, from_domain, mode)
+              [_, env_domain] -> DMARC.aligned?(env_domain, from_domain, mode)
               _ -> false
             end
         end
@@ -200,7 +180,7 @@ defmodule FeatherAdapters.AuthResults.DMARC do
     case find_entry(meta, :dkim) do
       %{result: :pass, properties: props} ->
         case List.keyfind(props, "header.d", 0) do
-          {_, d} -> domain_align?(d, from_domain, mode)
+          {_, d} -> DMARC.aligned?(d, from_domain, mode)
           nil -> false
         end
 
@@ -217,13 +197,5 @@ defmodule FeatherAdapters.AuthResults.DMARC do
       _ ->
         nil
     end
-  end
-
-  defp domain_align?(a, b, :strict), do: String.downcase(a) == String.downcase(b)
-
-  defp domain_align?(a, b, :relaxed) do
-    a = String.downcase(a)
-    b = String.downcase(b)
-    a == b or String.ends_with?(a, "." <> b) or String.ends_with?(b, "." <> a)
   end
 end
