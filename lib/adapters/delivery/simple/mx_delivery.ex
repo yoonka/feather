@@ -26,10 +26,16 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
     - a domain that does not exist, publishes a null MX (RFC 7505) or has
       neither MX nor address records fails permanently, while a DNS
       lookup that fails for a temporary reason fails temporarily.
+  - Each host is resolved to its IPv4 (A) and then IPv6 (AAAA) addresses,
+    which are tried in that order: an address that cannot be reached
+    moves on to the host's next address, then to the next MX (RFC 5321
+    §5.1). TLS still checks the host name, which is sent as SNI.
   - A permanent rejection (5xx) from an MX ends the group's attempt; a
     temporary one moves on to the next MX.
-  - A host that could not be reached is skipped for a while (see
+  - An address that could not be reached is skipped for a while (see
     `Feather.Utils.UnreachableHosts`).
+  - DNS answers, including "no such domain" ones, are cached for as
+    long as their TTL allows (see `Feather.DNS`).
   - If delivery fails for any domain group, the pipeline is halted with
     `{:failed_recipients, failures}`, listing only the recipients of the
     failed groups (see `FeatherAdapters.Adapter`).
@@ -80,6 +86,7 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
       "550 5.0.0 Remote server mx.example.org rejected: 550 5.1.1 no such user"
       "451 4.0.0 Remote server mx.example.org temporarily failed: 451 greylisted"
       "550 5.1.2 Domain exampel.org does not exist"
+      "556 5.1.10 Domain example.com accepts no mail (null MX)"
       "451 4.4.3 DNS lookup for example.org failed: :timeout"
   """
 
@@ -168,18 +175,65 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
     rejected ++ pending
   end
 
+  # RFC 5321 §5.1: each address of the host in turn, IPv4 first, until
+  # one can be reached. An SMTP reply, even a refusal, ends the host.
   defp send_smtp(host, from, rcpts, raw, state) do
-    options = [
-      relay: String.to_charlist(host),
+    case host_addresses(host, state.dns) do
+      {:ok, [_ | _] = addresses} ->
+        try_addresses(addresses, host, {from, rcpts, raw}, state)
+
+      {:ok, []} ->
+        {:error, {:no_host_address, host, :nodata}}
+
+      {:error, reason} ->
+        {:error, {:no_host_address, host, reason}}
+    end
+  end
+
+  # An address literal needs no lookup.
+  defp host_addresses(host, dns) do
+    case :inet.parse_strict_address(to_charlist(host)) do
+      {:ok, address} -> {:ok, [address]}
+      {:error, _} -> dns.(:address, host)
+    end
+  end
+
+  defp try_addresses([address | rest], host, email, state) do
+    case Remote.send(email, smtp_options(address, host, state),
+           unreachable_ttl: state.unreachable_ttl,
+           name: host
+         ) do
+      {:error, reason} = error ->
+        if rest != [] and unreachable?(reason),
+          do: try_addresses(rest, host, email, state),
+          else: error
+
+      result ->
+        result
+    end
+  end
+
+  defp unreachable?({:host_unreachable, _}), do: true
+  defp unreachable?(reason), do: Feather.Utils.UnreachableHosts.network_failure?(reason)
+
+  defp smtp_options(address, host, state) do
+    # gen_smtp binds the socket to the IPv4 wildcard unless told otherwise.
+    family =
+      if tuple_size(address) == 8, do: [:inet6, ip: {0, 0, 0, 0, 0, 0, 0, 0}], else: []
+
+    [
+      relay: :inet.ntoa(address),
       port: state.port,
       tls: state.tls,
       ssl: false,
       auth: :never,
       hostname: state.hostname,
-      tls_options: state.tls_options
+      # The address is already resolved: no MX lookup of the MX host.
+      no_mx_lookups: true,
+      sockopts: family,
+      # The connection is to an address; TLS still names the host.
+      tls_options: Keyword.put_new(state.tls_options, :server_name_indication, to_charlist(host))
     ]
-
-    Remote.send({from, rcpts, raw}, options, unreachable_ttl: state.unreachable_ttl)
   end
 
   @doc """
@@ -192,8 +246,8 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
 
   `dns` performs the lookups: `dns.(:mx, domain)` returns
   `{:ok, [{preference, host}]}` or `{:error, reason}`, and
-  `dns.(:address, domain)` returns `:ok` when the domain has an A or AAAA
-  record, or `{:error, reason}`.
+  `dns.(:address, name)` returns `{:ok, addresses}` (IPv4 first) or
+  `{:error, reason}`. The default uses `Feather.DNS`, which caches.
   """
   @spec resolve(String.t(), (atom(), String.t() -> term())) ::
           {:ok, [String.t()]} | {:error, term()}
@@ -202,7 +256,8 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
       {:ok, []} ->
         # No MX records: the domain itself is the implicit MX.
         case dns.(:address, domain) do
-          :ok -> {:ok, [domain]}
+          {:ok, [_ | _]} -> {:ok, [domain]}
+          {:ok, []} -> {:error, {:no_address, domain}}
           {:error, :nxdomain} -> {:error, {:no_address, domain}}
           {:error, reason} -> {:error, {:dns_error, domain, reason}}
         end
@@ -231,37 +286,9 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
   end
 
   @doc false
-  def dns_lookup(:mx, domain) do
-    case :inet_res.resolve(String.to_charlist(domain), :in, :mx) do
-      {:ok, msg} ->
-        records =
-          for rr <- :inet_dns.msg(msg, :anlist),
-              :inet_dns.rr(rr, :type) == :mx,
-              {pref, host} = :inet_dns.rr(rr, :data),
-              do: {pref, to_string(host)}
+  def dns_lookup(:mx, domain), do: Feather.DNS.lookup(domain, :mx)
 
-        {:ok, records}
-
-      {:error, {reason, _msg}} ->
-        {:error, reason}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  def dns_lookup(:address, domain) do
-    charlist = String.to_charlist(domain)
-
-    case {:inet.getaddr(charlist, :inet), :inet.getaddr(charlist, :inet6)} do
-      {{:ok, _}, _} -> :ok
-      {_, {:ok, _}} -> :ok
-      # Only "no such name" for both is permanent; any other error is not.
-      {{:error, :nxdomain}, {:error, :nxdomain}} -> {:error, :nxdomain}
-      {{:error, :nxdomain}, {:error, reason}} -> {:error, reason}
-      {{:error, reason}, _} -> {:error, reason}
-    end
-  end
+  def dns_lookup(:address, name), do: Feather.DNS.addresses(name)
 
   defp domain_of(rcpt) do
     rcpt
@@ -278,10 +305,13 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
     do: "550 5.1.2 Domain #{domain} does not exist"
 
   def format_reason({:remote_delivery_failed, {:null_mx, domain}}),
-    do: "550 5.1.10 Domain #{domain} accepts no mail (null MX)"
+    do: "556 5.1.10 Domain #{domain} accepts no mail (null MX)"
 
   def format_reason({:remote_delivery_failed, {:no_address, domain}}),
     do: "550 5.4.4 Domain #{domain} has neither MX nor address records"
+
+  def format_reason({:remote_delivery_failed, {:no_host_address, host, reason}}),
+    do: "451 4.4.3 No address found for mail server #{host}: #{inspect(reason)}"
 
   def format_reason({:remote_delivery_failed, {:dns_error, domain, reason}}),
     do: "451 4.4.3 DNS lookup for #{domain} failed: #{inspect(reason)}"
