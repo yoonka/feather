@@ -31,7 +31,7 @@ defmodule FeatherAdapters.Transformers.SRSRewriter do
   alias Feather.Logger
 
   def transform(%{to: recipients, from: original_from} = meta, opts) do
-    srs_domain = Keyword.fetch!(opts, :srs_domain)
+    srs_domain = opts |> Keyword.fetch!(:srs_domain) |> Feather.Address.to_ascii!()
     srs_secret = Keyword.fetch!(opts, :srs_secret)
     local_domains = Keyword.get(opts, :local_domains, [])
 
@@ -99,9 +99,10 @@ defmodule FeatherAdapters.Transformers.SRSRewriter do
 
   # Check if domain is local (under our control)
   defp local_domain?(address, local_domains) do
-    case String.split(address, "@") do
-      [_, domain] ->
+    case Feather.Address.split(address) do
+      {_, domain} when is_binary(domain) ->
         Enum.any?(local_domains, fn local ->
+          local = Feather.Address.to_ascii!(local)
           domain == local or String.ends_with?(domain, ".#{local}")
         end)
 

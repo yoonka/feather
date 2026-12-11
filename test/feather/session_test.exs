@@ -94,7 +94,12 @@ defmodule Feather.SessionTest do
       {:ok, state} = Session.handle_MAIL("sender@mta.test", new_state())
 
       {:ok, _reply, state} =
-        Session.handle_DATA("sender@mta.test", ["rcpt@mta.test"], "Subject: hi\r\n\r\nbody", state)
+        Session.handle_DATA(
+          "sender@mta.test",
+          ["rcpt@mta.test"],
+          "Subject: hi\r\n\r\nbody",
+          state
+        )
 
       refute state.mail_from?
       assert {:error, reply, _state} = Session.handle_RCPT("rcpt@mta.test", state)
@@ -281,13 +286,56 @@ defmodule Feather.SessionTest do
       {:ok, _exts, state} = Session.handle_EHLO("client.test", [], capture_state())
       trace = String.duplicate("Received: from x by y; date\r\n", 100)
 
-      assert {:error, reply, state} = send_data(state, ["rcpt@mta.test"], trace <> "Subject: hi\r\n\r\nbody")
+      assert {:error, reply, state} =
+               send_data(state, ["rcpt@mta.test"], trace <> "Subject: hi\r\n\r\nbody")
+
       assert reply =~ "554 5.4.6"
       refute state.mail_from?
       refute_received {:data, _raw, _meta}
 
       trace = String.duplicate("Received: from x by y; date\r\n", 99)
-      assert {:ok, _reply, _state} = send_data(state, ["rcpt@mta.test"], trace <> "Subject: hi\r\n\r\nbody")
+
+      assert {:ok, _reply, _state} =
+               send_data(state, ["rcpt@mta.test"], trace <> "Subject: hi\r\n\r\nbody")
+    end
+  end
+
+  describe "internationalized addresses (RFC 6531, IDNA 2008)" do
+    test "envelope domains reach adapters in lowercase ASCII, local parts unchanged" do
+      {:ok, _exts, state} = Session.handle_EHLO("client.test", [], capture_state())
+      {:ok, state} = Session.handle_MAIL("Иван@Пример.РФ", state)
+      assert {:ok, state} = Session.handle_RCPT("Rcpt@MTA.Test", state)
+
+      Session.handle_DATA("Иван@Пример.РФ", ["Rcpt@MTA.Test"], "Subject: hi\r\n\r\nbody", state)
+
+      assert_received {:data, raw, meta}
+      assert meta.from == "Иван@xn--e1afmkfd.xn--p1ai"
+      assert meta.to == ["Rcpt@mta.test"]
+      assert raw =~ " with UTF8SMTP id "
+    end
+
+    test "ASCII-only envelopes keep the ESMTP keyword" do
+      {:ok, _exts, state} = Session.handle_EHLO("client.test", [], capture_state())
+      send_data(state, ["rcpt@пример.рф"])
+
+      assert_received {:data, raw, meta}
+      assert meta.to == ["rcpt@xn--e1afmkfd.xn--p1ai"]
+      assert raw =~ " with ESMTP id "
+    end
+
+    test "an address with several @ is refused: it may be relayed by the next server" do
+      address = "victim@evil.test@client.test"
+      assert {:error, "553 5.1.7" <> _, _} = Session.handle_MAIL(address, new_state())
+
+      {:ok, state} = Session.handle_MAIL("sender@client.test", new_state())
+      assert {:error, "553 5.1.3" <> _, _} = Session.handle_RCPT(address, state)
+    end
+
+    test "domains IDNA 2008 refuses are rejected at MAIL and RCPT" do
+      assert {:error, "553 5.1.7" <> _, _} = Session.handle_MAIL("a@😀.com", new_state())
+
+      {:ok, state} = Session.handle_MAIL("sender@client.test", new_state())
+      assert {:error, "553 5.1.3" <> _, _} = Session.handle_RCPT("b@-bad.рф", state)
     end
   end
 

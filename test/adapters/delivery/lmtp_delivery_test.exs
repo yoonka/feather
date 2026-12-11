@@ -8,20 +8,21 @@ defmodule FeatherAdapters.Delivery.LMTPDeliveryTest do
 
   # A minimal LMTP server: rejects bad@ for good and full@ for now,
   # accepts everything else, and reports each delivered message.
-  defp start_mda do
+  defp start_mda(utf8? \\ false) do
     {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :line, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listen)
     test = self()
-    pid = spawn_link(fn -> accept_loop(listen, test) end)
+    pid = spawn_link(fn -> accept_loop(listen, test, utf8?) end)
     on_exit(fn -> Process.exit(pid, :kill) end)
     port
   end
 
-  defp accept_loop(listen, test) do
+  defp accept_loop(listen, test, utf8?) do
     {:ok, socket} = :gen_tcp.accept(listen)
     :gen_tcp.send(socket, "220 mda.test LMTP ready\r\n")
+    Process.put(:utf8?, utf8?)
     session(socket, test, [])
-    accept_loop(listen, test)
+    accept_loop(listen, test, utf8?)
   end
 
   defp session(socket, test, rcpts) do
@@ -35,6 +36,15 @@ defmodule FeatherAdapters.Delivery.LMTPDeliveryTest do
       {:ok, "RCPT TO:<" <> rest} ->
         :gen_tcp.send(socket, "250 2.1.5 ok\r\n")
         session(socket, test, [hd(String.split(rest, ">")) | rcpts])
+
+      {:ok, "LHLO" <> _} ->
+        last = if Process.get(:utf8?), do: "250-8BITMIME\r\n250 SMTPUTF8", else: "250 8BITMIME"
+        :gen_tcp.send(socket, "250-mda.test\r\n250-PIPELINING\r\n#{last}\r\n")
+        session(socket, test, rcpts)
+
+      {:ok, "MAIL" <> _ = line} ->
+        send(test, {:mail, String.trim_trailing(line)})
+        reply(socket, "250 2.1.0 ok", test, rcpts)
 
       {:ok, "DATA" <> _} ->
         :gen_tcp.send(socket, "354 go ahead\r\n")
@@ -109,5 +119,27 @@ defmodule FeatherAdapters.Delivery.LMTPDeliveryTest do
     bad = reply_of(deliver(port, ["bad@mda.test"]))
     assert bad =~ ~r/\A550 5\.0\.0 Remote server 127\.0\.0\.1 rejected: 550 5\.1\.1/
     refute Adapter.temporary?(bad)
+  end
+
+  describe "SMTPUTF8 (RFC 6531)" do
+    test "an ASCII message is sent without the parameter" do
+      port = start_mda()
+      assert {:ok, _meta, _state} = deliver(port, ["user@example.com"])
+      assert_received {:mail, "MAIL FROM:<a@sender.test>"}
+    end
+
+    test "a UTF-8 recipient goes with SMTPUTF8 to an MDA that offers it" do
+      port = start_mda(true)
+      assert {:ok, _meta, _state} = deliver(port, ["иван@example.com"])
+      assert_received {:mail, "MAIL FROM:<a@sender.test> SMTPUTF8"}
+      assert_received {:delivered, ["иван+INBOX@example.com"]}
+    end
+
+    test "an MDA without SMTPUTF8 gets nothing, and the failure is permanent" do
+      port = start_mda()
+      result = deliver(port, ["иван@example.com"])
+      assert reply_of(result) =~ ~r/^553 5\.6\.7 /
+      refute_received {:mail, _}
+    end
   end
 end

@@ -263,6 +263,58 @@ defmodule FeatherAdapters.Delivery.MXDeliveryTest do
     end
   end
 
+  describe "an MX host without SMTPUTF8" do
+    # On ::1, so a Receiver can have 127.0.0.1 at the same port.
+    defp start_ascii_host(port) do
+      opts = [:inet6, :binary, ip: {0, 0, 0, 0, 0, 0, 0, 1}, packet: :line, active: false]
+      {:ok, listen} = :gen_tcp.listen(port, [reuseaddr: true] ++ opts)
+      spawn_link(fn -> ascii_host(listen) end)
+    end
+
+    defp ascii_host(listen) do
+      {:ok, socket} = :gen_tcp.accept(listen)
+      :gen_tcp.send(socket, "220 old.test ESMTP\r\n")
+      ascii_session(socket)
+      ascii_host(listen)
+    end
+
+    defp ascii_session(socket) do
+      with {:ok, line} <- :gen_tcp.recv(socket, 0, 5_000) do
+        :gen_tcp.send(socket, if(line =~ ~r/^QUIT/i, do: "221 bye\r\n", else: "250 old.test\r\n"))
+        if line =~ ~r/^QUIT/i, do: :gen_tcp.close(socket), else: ascii_session(socket)
+      end
+    end
+
+    defp two_hosts(first, second) do
+      dns(%{
+        "ok.test" => {:ok, [{10, first}, {20, second}]},
+        "old.test" => {:host, {:ok, [{0, 0, 0, 0, 0, 0, 0, 1}]}},
+        "new.test" => {:host, {:ok, [{127, 0, 0, 1}]}},
+        "gone.test" => {:host, {:error, :nxdomain}}
+      })
+    end
+
+    test "is passed over for the next one" do
+      port = start_receiver()
+      start_ascii_host(port)
+      dns = two_hosts("old.test", "new.test")
+
+      assert {:ok, _, _} = deliver(["иван@ok.test"], dns: dns, port: port)
+      assert_received {:received, "a@sender.test", ["иван@ok.test"]}
+    end
+
+    test "ends delivery only when no other host may yet take the message" do
+      port = free_port()
+      start_ascii_host(port)
+      rcpt = "иван@ok.test"
+      reply = fn dns -> replies(deliver([rcpt], dns: dns, port: port))[rcpt] end
+
+      assert reply.(two_hosts("old.test", "old.test")) =~ "553 5.6.7 Remote server old.test"
+      assert reply.(two_hosts("gone.test", "old.test")) =~ ~r/^451 /
+      assert reply.(two_hosts("old.test", "gone.test")) =~ ~r/^451 /
+    end
+  end
+
   describe "addresses of an MX host (RFC 5321 §5.1)" do
     test "an address that cannot be reached moves on to the host's next one" do
       port = start_receiver()

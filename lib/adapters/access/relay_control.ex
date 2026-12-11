@@ -117,7 +117,7 @@ defmodule FeatherAdapters.Access.RelayControl do
       |> Enum.reject(&is_nil/1)
 
     %{
-      local_domains: MapSet.new(local_domains),
+      local_domains: MapSet.new(local_domains, &Feather.Address.to_ascii!/1),
       trusted_ips: parsed_ips
     }
   end
@@ -153,8 +153,8 @@ defmodule FeatherAdapters.Access.RelayControl do
   # Private functions
 
   defp extract_domain(email) do
-    case String.split(email, "@") do
-      [_local, domain] -> domain
+    case Feather.Address.split(email) do
+      {_local, domain} when is_binary(domain) -> domain
       _ -> ""
     end
   end

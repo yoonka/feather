@@ -50,7 +50,15 @@ defmodule FeatherAdapters.Routing.ByDomain do
 
   @impl true
   def init_session(opts) do
-    %{routes: Keyword.fetch!(opts, :routes)}
+    # Route keys in lowercase ASCII, as Feather.Session hands over envelope
+    # domains (Feather.Address); :default and other non-string keys as they are.
+    routes =
+      Map.new(Keyword.fetch!(opts, :routes), fn
+        {domain, route} when is_binary(domain) -> {Feather.Address.to_ascii!(domain), route}
+        other -> other
+      end)
+
+    %{routes: routes}
   end
 
   @impl true
@@ -60,7 +68,7 @@ defmodule FeatherAdapters.Routing.ByDomain do
     from = Map.get(meta, :from)
     grouped =
       Enum.group_by(recipients, fn email ->
-        [_user, domain] = String.split(email, "@")
+        {_local, domain} = Feather.Address.split(email)
         Map.get(routes, domain, Map.get(routes, :default))
       end)
 

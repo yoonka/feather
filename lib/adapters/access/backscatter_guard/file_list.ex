@@ -29,7 +29,7 @@ defmodule FeatherAdapters.Access.BackscatterGuard.FileList do
 
   def valid_recipient?(address, opts) do
     path = Keyword.fetch!(opts, :path)
-    domains = opts |> Keyword.fetch!(:domains) |> MapSet.new(&String.downcase/1)
+    domains = opts |> Keyword.fetch!(:domains) |> MapSet.new(&Feather.Address.to_ascii!/1)
 
     case String.split(address, "@", parts: 2) do
       [localpart, addr_domain] ->
