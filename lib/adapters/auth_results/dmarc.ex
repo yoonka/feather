@@ -133,23 +133,17 @@ defmodule FeatherAdapters.AuthResults.DMARC do
 
   # ---- DMARC record lookup -------------------------------------------------
 
+  # Through Feather.DNS, which caches the answer and an absent record alike.
   defp lookup_dmarc(domain, timeout) do
-    name = ~c"_dmarc.#{domain}"
+    case Feather.DNS.lookup("_dmarc.#{domain}", :txt, timeout: timeout) do
+      {:ok, records} ->
+        case Enum.find(records, &String.starts_with?(String.downcase(&1), "v=dmarc1")) do
+          nil -> {:error, :no_dmarc}
+          record -> {:ok, record}
+        end
 
-    case :inet_res.resolve(name, :in, :txt, timeout: timeout) do
-      {:ok, {:dns_rec, _, _, answers, _, _}} ->
-        record =
-          answers
-          |> Enum.find_value(fn
-            {:dns_rr, _, :txt, _, _, _, parts, _, _, _} ->
-              joined = parts |> Enum.map(&to_string/1) |> Enum.join("")
-              if String.starts_with?(String.downcase(joined), "v=dmarc1"), do: joined
-          end)
-
-        if record, do: {:ok, record}, else: {:error, :no_dmarc}
-
-      {:error, :nxdomain} -> {:error, :nxdomain}
-      {:error, reason} -> {:error, reason}
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

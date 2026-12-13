@@ -133,11 +133,44 @@ defmodule FeatherAdapters.Delivery.Remote do
   A host marked unreachable is not contacted: `{:error, {:host_unreachable,
   host}}`. A host that fails to connect is marked for `:unreachable_ttl`
   seconds of `opts` (default 300).
+
+  When `:relay` is an address, `:name` in `opts` is the server's name,
+  shown in the replies (and so in a DSN's `Remote-MTA`) instead of the
+  address. The address is still what is marked unreachable.
   """
   @spec send({String.t(), [String.t()], binary()}, keyword(), keyword()) ::
           :ok | {:error, term()} | {:failed_recipients, [{String.t(), term()}]}
   def send(email, options, opts \\ []) do
     host = options |> Keyword.fetch!(:relay) |> to_string()
+
+    case do_send(email, options, opts, host) do
+      :ok -> :ok
+      result -> rename(result, opts[:name])
+    end
+  end
+
+  defp rename(result, nil), do: result
+  defp rename({:error, reason}, name), do: {:error, rename_reason(reason, name)}
+
+  defp rename({:failed_recipients, failures}, name),
+    do:
+      {:failed_recipients,
+       Enum.map(failures, fn {r, reason} -> {r, rename_reason(reason, name)} end)}
+
+  defp rename_reason({type, {kind, _host, detail}}, name)
+       when kind in [
+              :permanent_failure,
+              :temporary_failure,
+              :network_failure,
+              :missing_requirement,
+              :unexpected_response
+            ],
+       do: {type, {kind, name, detail}}
+
+  defp rename_reason({:host_unreachable, _host}, name), do: {:host_unreachable, name}
+  defp rename_reason(reason, _name), do: reason
+
+  defp do_send(email, options, opts, host) do
     port = Keyword.get(options, :port, 25)
 
     if UnreachableHosts.unreachable?(host, port) do

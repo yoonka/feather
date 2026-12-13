@@ -108,8 +108,9 @@ defmodule FeatherMail.MixProject do
           Feather.MailQueue.Entry,
           Feather.MailQueue.BucketWorker,
           Feather.MailQueue.Supervisor,
+          Feather.PipelineValidator,
           Feather.Delivery,
-          Feather.PipelineValidator
+          Feather.DNS
         ],
         "🧩 Adapter Behavior": [
           FeatherAdapters.Adapter
@@ -122,6 +123,7 @@ defmodule FeatherMail.MixProject do
         ],
         "🔒 Access Adapters": [
           FeatherAdapters.Access.IPFilter,
+          FeatherAdapters.Access.NullMXSender,
           FeatherAdapters.Access.RelayControl,
           FeatherAdapters.Access.SimpleAccess,
           FeatherAdapters.Access.SenderDomainValidator,

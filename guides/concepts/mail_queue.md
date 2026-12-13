@@ -110,11 +110,15 @@ Resolving a recipient's domain follows RFC 5321 §5.1:
 | MX records | Tried by preference; equal preferences in random order. Never the domain's own address, even if every MX fails. |
 | No MX records | The domain's own address (implicit MX). |
 | Domain does not exist | Permanent: `550 5.1.2`. |
-| Null MX (RFC 7505) | Permanent: `550 5.1.10`. |
+| Null MX (RFC 7505) | Permanent: `556 5.1.10`. |
 | Neither MX nor address | Permanent: `550 5.4.4`. |
 | Lookup failed (timeout, SERVFAIL) | Temporary: `451 4.4.3`, retried. |
 
-A `5xx` from an MX ends the attempt; a `4xx` moves on to the next MX. A host that cannot be reached (refused, timed out) is remembered for 5 minutes (`unreachable_ttl`), and messages for it are deferred without connecting, rather than each waiting out its own connection timeout (RFC 5321 §4.5.4.1). `SMTPForward` does the same for its relay.
+Each MX host is resolved to its addresses, IPv4 (A) first and then IPv6 (AAAA), and they are tried in that order: an address that cannot be reached moves on to the host's next address, and then to the next MX. An MX host with no address at all is skipped; if none is left, the failure is temporary (`451 4.4.3`). TLS still checks the MX host's name, which is sent as SNI.
+
+A `5xx` from an MX ends the attempt; a `4xx` moves on to the next MX. An address that cannot be reached (refused, timed out) is remembered for 5 minutes (`unreachable_ttl`), and messages for it are deferred without connecting, rather than each waiting out its own connection timeout (RFC 5321 §4.5.4.1). `SMTPForward` does the same for its relay.
+
+DNS answers are cached by `Feather.DNS`: records for their TTL, and "no such domain" or "no such record" answers for the time their zone's SOA record allows (RFC 2308), at most 3 hours. Failed lookups are not cached, so they are retried.
 
 ---
 
