@@ -42,6 +42,22 @@ defmodule FeatherAdapters.Routing.ByDomainTest do
     }
   end
 
+  test "expands aliases from its :transformers before choosing routes" do
+    aliases = %{"team@example.com" => ["alice@example.com", "bob@elsewhere.test"]}
+
+    state =
+      ByDomain.init_session(
+        transformers: [{FeatherAdapters.Transformers.Simple.AliasResolver, aliases: aliases}],
+        routes: routes()
+      )
+
+    meta = %{from: "sender@example.org", to: ["team@example.com"]}
+    assert {:ok, _meta, _state} = ByDomain.deliver(@msg, meta, state)
+
+    assert_received {:delivered, :local, _raw, %{to: ["alice@example.com"]}}
+    assert_received {:delivered, :remote, _raw, %{to: ["bob@elsewhere.test"]}}
+  end
+
   test "narrows :to per route but carries the rest of the session meta forward" do
     meta = %{
       from: "sender@example.org",
@@ -120,5 +136,29 @@ defmodule FeatherAdapters.Routing.ByDomainTest do
 
     assert_received {:delivered, :ok, _raw, %{to: ["a@ok.test"]}}
     assert FeatherAdapters.Adapter.reply(ByDomain, reason) =~ ~r/\A451 4\.0\.0 /
+  end
+
+  test "without :default, an unlisted domain fails its recipients, not the delivery" do
+    state = ByDomain.init_session(routes: %{"ok.test" => {CapturingDelivery, [tag: :ok]}})
+    meta = %{from: "", to: ["a@ok.test", "u@other.org", "postmaster"]}
+
+    assert {:halt, {:failed_recipients, failures}, _} = ByDomain.deliver(@msg, meta, state)
+
+    assert Enum.sort(failures) == [
+             {"postmaster", "550 5.4.4 No route to <postmaster>"},
+             {"u@other.org", "550 5.4.4 No route to <u@other.org>"}
+           ]
+
+    assert_received {:delivered, :ok, _raw, %{to: ["a@ok.test"]}}
+  end
+
+  test "an address without a domain takes :default; one with several @ fails" do
+    state = ByDomain.init_session(routes: routes())
+    meta = %{from: "", to: ["postmaster", "a@evil.test@example.com"]}
+
+    assert {:halt, {:failed_recipients, [{"a@evil.test@example.com", "550 " <> _}]}, _} =
+             ByDomain.deliver(@msg, meta, state)
+
+    assert_received {:delivered, :remote, _raw, %{to: ["postmaster"]}}
   end
 end

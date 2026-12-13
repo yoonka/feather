@@ -30,6 +30,7 @@ defmodule FeatherAdapters.Access.NullMXSenderTest do
           "a@down.test",
           "a@gone.test",
           "a@x.a..b",
+          "a@a\\.b.test",
           "",
           "postmaster"
         ] do
