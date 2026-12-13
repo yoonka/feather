@@ -19,6 +19,13 @@ tls_cert_path = System.get_env("FEATHER_TLS_CERT_PATH") || "/etc/feather/tls.cer
 # tls_options below.
 #
 # log_level: :info  # Elixir logger level; also FEATHER_LOG_LEVEL (default :info)
+#
+# validate_pipeline: true  # Check pipeline.exs before using it (default false):
+#   a module that does not exist, a transformer the adapter would ignore,
+#   or a malformed route stops Feather at startup with a list of every
+#   problem, and makes a hot reload keep the running pipeline. Without
+#   it, such mistakes are skipped silently on every message. See
+#   Feather.PipelineValidator.
 server =
   [
     name: "Feather MTA Server",

@@ -6,7 +6,13 @@ defmodule Feather.ConfigLoader do
 
   - Reads the config directory from `Application.get_env(:feather, :config_folder)`,
     which is set in `config/runtime.exs` (with OS-specific defaults and/or overrides).
-  - Hot-reloads `pipeline.exs` on change.
+  - With `validate_pipeline: true` in `server.exs`, checks `pipeline.exs`
+    with `Feather.PipelineValidator`: at startup an invalid pipeline stops
+    Feather, listing every problem; a hot reload with problems is refused.
+    Off by default.
+  - Hot-reloads `pipeline.exs` on change. A reload that fails (the file
+    does not evaluate, or validation is on and the pipeline is invalid)
+    is logged and the running pipeline is kept.
   - Logs a restart hint when `server.exs` changes.
   """
 
@@ -62,7 +68,7 @@ defmodule Feather.ConfigLoader do
     end
   end
 
-  defp server_path,   do: Path.join(config_dir!(), @server_file)
+  defp server_path, do: Path.join(config_dir!(), @server_file)
   defp pipeline_path, do: Path.join(config_dir!(), @pipeline_file)
 
   defp load_server_config! do
@@ -71,6 +77,7 @@ defmodule Feather.ConfigLoader do
 
     server_opts = eval_keyword!(path, "server")
     apply_log_level!(server_opts[:log_level])
+    validate_pipeline?(server_opts)
     Application.put_env(:feather, :smtp_server, server_opts)
   end
 
@@ -89,12 +96,69 @@ defmodule Feather.ConfigLoader do
     raise "Invalid log_level #{inspect(other)} in #{@server_file}: expected one of #{inspect(@log_levels)}"
   end
 
+  @doc false
+  # `validate_pipeline:` in server.exs turns on Feather.PipelineValidator
+  # for pipeline.exs. Off unless set to true.
+  def validate_pipeline?(server_opts) do
+    case server_opts[:validate_pipeline] do
+      nil ->
+        false
+
+      value when is_boolean(value) ->
+        value
+
+      other ->
+        raise "Invalid validate_pipeline #{inspect(other)} in #{@server_file}: expected true or false"
+    end
+  end
+
+  defp validate_pipeline_enabled? do
+    validate_pipeline?(Application.get_env(:feather, :smtp_server) || [])
+  end
+
   defp load_pipeline_config! do
     path = ensure_exists!(pipeline_path(), "pipeline")
     Logger.info("📄 Loading pipeline config: #{path}")
 
-    pipeline_opts = eval_keyword!(path, "pipeline")
-    Feather.PipelineManager.update_pipeline(pipeline_opts)
+    path
+    |> read_pipeline!(validate_pipeline_enabled?())
+    |> Feather.PipelineManager.update_pipeline()
+  end
+
+  @doc false
+  # Evaluates the pipeline file and, when `validate?`, validates it;
+  # raises on any problem.
+  def read_pipeline!(path, validate?) do
+    pipeline = eval_keyword!(path, "pipeline")
+
+    case validate? && Feather.PipelineValidator.validate(pipeline) do
+      result when result in [false, :ok] ->
+        pipeline
+
+      {:error, problems} ->
+        raise """
+        Invalid Feather pipeline in #{path}:
+        #{Enum.map_join(problems, "\n", &("  * " <> &1))}
+        """
+    end
+  end
+
+  @doc false
+  # A hot reload: on any problem, log it and keep the running pipeline.
+  # Raising here would crash this process, and its restart would fail on
+  # the same file.
+  def reload_pipeline(
+        path,
+        validate? \\ validate_pipeline_enabled?(),
+        update \\ &Feather.PipelineManager.update_pipeline/1
+      ) do
+    path |> read_pipeline!(validate?) |> update.()
+    :ok
+  rescue
+    error ->
+      message = Exception.message(error)
+      Logger.error("#{@pipeline_file} not reloaded; keeping the running pipeline. #{message}")
+      {:error, message}
   end
 
   defp ensure_exists!(path, which) do
@@ -108,6 +172,7 @@ defmodule Feather.ConfigLoader do
         - #{@pipeline_file} (hot-reloaded on change)
       """
     end
+
     path
   end
 
@@ -153,7 +218,6 @@ defmodule Feather.ConfigLoader do
       {:ok, pid} ->
         case FileSystem.subscribe(pid) do
           :ok -> :ok
-
         end
 
       _ ->
@@ -191,7 +255,7 @@ defmodule Feather.ConfigLoader do
       @pipeline_file ->
         Logger.info("🔁 #{Path.basename(path)} changed — reloading pipeline.")
         # Re-evaluate only the pipeline (keeps server options stable until restart)
-        load_pipeline_config!()
+        reload_pipeline(pipeline_path())
 
       _ ->
         :ok

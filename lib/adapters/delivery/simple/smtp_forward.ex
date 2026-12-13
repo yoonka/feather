@@ -48,7 +48,7 @@ defmodule FeatherAdapters.Delivery.SMTPForward do
       {FeatherAdapters.Delivery.SMTPForward,
        server: "smtp.relay.example",
        transformers: [
-         {FeatherAdapters.Transformers.SimpleAliasResolver,
+         {FeatherAdapters.Transformers.Simple.AliasResolver,
           aliases: %{"team@localhost" => ["alice@remote", "bob@remote"]}}
        ]}
 
