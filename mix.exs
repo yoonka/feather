@@ -108,6 +108,7 @@ defmodule FeatherMail.MixProject do
           Feather.MailQueue.Entry,
           Feather.MailQueue.BucketWorker,
           Feather.MailQueue.Supervisor,
+          Feather.PipelineValidator,
           Feather.Delivery,
           Feather.DNS,
           Feather.DMARC
@@ -145,7 +146,7 @@ defmodule FeatherMail.MixProject do
         ],
         "🪄 Transformers": [
           FeatherAdapters.Transformers.ReturnPathInjector,
-          FeatherAdapters.Transformers.SimpleAliasResolver,
+          FeatherAdapters.Transformers.Simple.AliasResolver,
           FeatherAdapters.Transformers.Transformable,
           FeatherAdapters.Transformers.SpamHeaders,
           FeatherAdapters.Transformers.Quarantine

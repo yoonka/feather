@@ -11,8 +11,8 @@ defmodule Feather.DNS do
       no records of that type (NODATA).
     * `{:error, :nxdomain}`: the name does not exist. A name DNS cannot
       hold (an empty label, a label over 63 octets, a name over 253, or
-      non-ASCII characters) gives this too, without a query:
-      `:inet_res` would raise on it.
+      non-ASCII characters), or one with a backslash, gives this too,
+      without a query: `:inet_res` would raise on it.
     * `{:error, reason}`: the lookup failed (`:timeout`, `:servfail`,
       `:refused`, ...). Temporary: try again later.
 
@@ -71,10 +71,12 @@ defmodule Feather.DNS do
     if valid_name?(name), do: do_lookup(name, type, opts), else: {:error, :nxdomain}
   end
 
-  # RFC 1035 §2.3.4.
+  # RFC 1035 §2.3.4. A backslash is refused as well: `:inet_res` reads it as
+  # an escape, so `a\.b` is one label to it, which the length check below
+  # does not see, and a name ending in one only ever times out.
   defp valid_name?(name) do
     byte_size(name) in 1..253 and
-      not Regex.match?(~r/[^\x21-\x7E]/, name) and
+      not Regex.match?(~r/[^\x21-\x7E]|\\/, name) and
       name |> String.split(".") |> Enum.all?(&(byte_size(&1) in 1..63))
   end
 

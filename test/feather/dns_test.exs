@@ -89,13 +89,18 @@ defmodule Feather.DNSTest do
           "",
           "пример.рф",
           "a b.test",
+          "a\\.b.example.com",
+          "example.com\\",
           Enum.map_join(1..60, ".", fn _ -> "label" end)
         ] do
       assert DNS.lookup(name, :mx, resolver: resolver) == {:error, :nxdomain}, name
     end
 
-    # The default resolver too: this raised in :inet_res.
+    # The default resolver too: these raised in :inet_res. In the second,
+    # every dot is escaped, which makes one label of 79 octets.
+    escaped = Enum.map_join(1..40, "\\.", fn _ -> "a" end) <> ".example.com"
     assert DNS.lookup("x.a..example.com", :mx) == {:error, :nxdomain}
+    assert DNS.lookup(escaped, :mx) == {:error, :nxdomain}
   end
 
   test "nothing is stored once the storage is full", %{resolver: r} do
