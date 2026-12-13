@@ -12,7 +12,7 @@ pipeline =
      ]},
     {FeatherAdapters.Routing.ByDomain,
      transformers: [
-       {FeatherAdapters.Transformers.SimpleAliasResolver,
+       {FeatherAdapters.Transformers.Simple.AliasResolver,
         aliases: %{
           "support@localhost" => ["edwin@localhost", "steve@localhost", "nguthiruedwin@gmail.com"]
         }}

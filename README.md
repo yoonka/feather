@@ -57,6 +57,11 @@ After install, edit the config files in `/etc/feather` (Linux) or `/usr/local/et
 
 Override the config directory with the `FEATHER_CONFIG_FOLDER` env var.
 
+Add `validate_pipeline: true` to `server.exs` to have Feather check
+`pipeline.exs` before using it: a misspelled module or malformed route
+then stops startup with a list of every problem, instead of being
+skipped silently on every message.
+
 ### Managing the service
 
 ```bash
