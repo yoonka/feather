@@ -21,24 +21,35 @@ defmodule FeatherAdapters.Routing.ByDomain do
 
   Accepts the following options:
 
-    * `:routes` - a map of domain names to delivery adapter modules.
-      You may also provide a `:default` key to handle unmatched domains.
-      Without it, a recipient in an unmatched domain fails permanently
-      (`550 5.4.4`); the other recipients are still delivered.
+    * `:routes` - a map of domain names to delivery adapters, each a
+      `{Module, options}` tuple. You may also provide a `:default` key to
+      handle unmatched domains. Without it, a recipient in an unmatched
+      domain fails permanently (`550 5.4.4`); the other recipients are
+      still delivered.
+    * `:transformers` - transformers applied before recipients are
+      grouped, so an alias that expands to another domain is routed by
+      the address it expands to (see
+      `FeatherAdapters.Transformers.Transformable`).
+
+  With `validate_pipeline: true` in `server.exs`, both are checked at
+  startup by `Feather.PipelineValidator`.
 
   ## Example
 
-      {
-        Feather.Routing.ByDomain,
-        routes: %{
-          "example.com" => Feather.Delivery.LocalDovecot,
-          :default => Feather.Delivery.SMTP
-        }
-      }
+      {FeatherAdapters.Routing.ByDomain,
+       transformers: [
+         {FeatherAdapters.Transformers.Simple.AliasResolver,
+          aliases: %{"team@example.com" => ["alice@example.com", "bob@gmail.com"]}}
+       ],
+       routes: %{
+         "example.com" => {FeatherAdapters.Delivery.LMTPDelivery, host: "127.0.0.1", port: 24},
+         :default => {FeatherAdapters.Delivery.MXDelivery, hostname: "mx.example.com"}
+       }}
 
   In the above example:
-    - Messages to `@example.com` are delivered using `LocalDovecot`.
-    - All other domains are forwarded using `SMTP`.
+    - `team@example.com` expands to Alice and Bob before routing.
+    - Messages to `@example.com` are delivered over LMTP.
+    - All other domains, `bob@gmail.com` included, are delivered by MX.
 
   ## Notes
 
