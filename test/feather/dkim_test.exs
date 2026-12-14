@@ -348,7 +348,17 @@ defmodule Feather.DKIMTest do
           "bh=YQ==; b=YQ==; " <> tag <> "\r\n" <> @message
       end
 
-      for tag <- ["l=" <> digits, "t=" <> digits, "x=" <> digits, "t=+1", "l=-1", "l=1 2", "z=a#{spaces}b"] do
+      # An empty tag, too.
+      for tag <- [
+            "; n=x",
+            "l=" <> digits,
+            "t=" <> digits,
+            "x=" <> digits,
+            "t=+1",
+            "l=-1",
+            "l=1 2",
+            "z=a#{spaces}b"
+          ] do
         {micros, results} = :timer.tc(fn -> verify(field.(tag), %{}) end)
         assert [%Result{result: :permerror}] = results
         assert micros < 2_000_000
@@ -426,7 +436,9 @@ defmodule Feather.DKIMTest do
     end
 
     test ":only_domains examines a bounded number of fields" do
-      field = "DKIM-Signature: v=1; a=rsa-sha256; d=other.example; s=sel; h=from; bh=YQ==; b=YQ==\r\n"
+      field =
+        "DKIM-Signature: v=1; a=rsa-sha256; d=other.example; s=sel; h=from; bh=YQ==; b=YQ==\r\n"
+
       raw = String.duplicate(field, 100_000) <> @message
       seen = :counters.new(1, [])
 

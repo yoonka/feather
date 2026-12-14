@@ -100,11 +100,11 @@ defmodule FeatherAdapters.Transformers.AuthenticationResults do
     end
   end
 
-  # A token (RFC 2045 §5.1, no tspecials such as "/" and ":"), or an
-  # address, goes as it is; anything else is quoted.
   defp quote_if_needed(v) do
     str = v |> to_string() |> unfold() |> printable() |> limit(@max_value_bytes)
 
+    # An RFC 8601 value is an RFC 2045 token (so no ":", "/" or "=") or
+    # quoted; "@" may stand in an address.
     if Regex.match?(~r/\A[A-Za-z0-9._@+-]+\z/, str) do
       str
     else
