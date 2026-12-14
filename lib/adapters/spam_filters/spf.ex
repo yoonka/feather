@@ -59,8 +59,11 @@ defmodule FeatherAdapters.SpamFilters.SPF do
 
   @impl true
   def init_filter(opts) do
+    bin = Keyword.get(opts, :spfquery_path, "spfquery")
+    FeatherAdapters.SPFQuery.warn_if_missing(bin)
+
     %{
-      bin: Keyword.get(opts, :spfquery_path, "spfquery"),
+      bin: bin,
       timeout: Keyword.get(opts, :timeout, @default_timeout),
       treat_as_spam: Keyword.get(opts, :treat_as_spam, [:fail]) |> MapSet.new(),
       scores: Map.merge(@default_scores, Keyword.get(opts, :scores, %{}))

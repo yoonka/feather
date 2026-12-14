@@ -44,6 +44,9 @@ defmodule FeatherAdapters.SpamFilters do
     * `{:spam, score, tags}` — spam verdict. Action policy decides what to do.
     * `:defer` — temporary failure (scanner unavailable). Action policy
       decides whether to pass, reject (4xx), or treat as spam.
+    * `{:defer, score, tags}` — looks like spam, but a temporary failure
+      may be why. `:on_spam` applies, except that a rejection is temporary
+      (451), so the sender tries again.
     * `:skip` — not applicable in this context; pipeline continues unchanged.
 
   ## Action policy
@@ -59,7 +62,8 @@ defmodule FeatherAdapters.SpamFilters do
 
   ## How verdicts reach the rest of the pipeline
 
-  Every verdict (ham or spam, with a numeric score) is recorded under
+  Every verdict (ham or spam with a numeric score, or `:defer` with a
+  score of 0.0) is recorded under
   `meta[:spam][module] = %{score: score, tags: tags, verdict: …}` so later
   adapters (delivery, routing) can use it. Tagging is materialised by the
   `FeatherAdapters.Transformers.SpamHeaders` transformer attached to a
@@ -87,6 +91,7 @@ defmodule FeatherAdapters.SpamFilters do
           | {:ham, score, [tag]}
           | {:spam, score, [tag]}
           | :defer
+          | {:defer, score, [tag]}
           | :skip
 
   @callback init_filter(opts :: keyword()) :: any()

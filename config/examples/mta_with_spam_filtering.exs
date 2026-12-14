@@ -6,7 +6,7 @@
 #   1. IPFilter       — reject known-bad networks immediately.
 #   2. DNSBL          — query RBLs at MAIL FROM; reject confirmed senders.
 #   3. SPF            — verify envelope sender (libspf2 spfquery).
-#   4. DKIM           — verify signatures at DATA (opendkim-testmsg).
+#   4. DKIM           — verify signatures at DATA (built in, Feather.DKIM).
 #   5. DMARC          — compose SPF + DKIM with the published policy.
 #   6. Rspamd         — full content scan; the most accurate scorer.
 #   7. Rules          — local regex fallback for obvious patterns.
