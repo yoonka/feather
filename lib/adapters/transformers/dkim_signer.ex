@@ -56,7 +56,8 @@ defmodule FeatherAdapters.Transformers.DKIMSigner do
   def transform_data(raw, meta, _state, opts) do
     key_path = Keyword.fetch!(opts, :private_key)
 
-    with {:ok, key} <- load_key(key_path, Keyword.get(opts, :encrypted)),
+    with true <- is_binary(key_path) || {:error, :not_a_path},
+         {:ok, key} <- load_key(key_path, Keyword.get(opts, :encrypted)),
          :ok <- check_algorithm(Keyword.get(opts, :algorithm), key),
          {:ok, signed} <- DKIM.sign(raw, sign_opts(opts, key)) do
       {signed, meta}
@@ -74,13 +75,27 @@ defmodule FeatherAdapters.Transformers.DKIMSigner do
   end
 
   defp not_signing(key_path, why) do
-    Logger.error("DKIM: not signing with #{key_path}: #{why}")
+    Logger.error("DKIM: not signing with #{key_label(key_path)}: #{why}")
   end
 
+  # The path, but never key material: PEM text given in place of a path
+  # stays out of the log, and so does a value that isn't a string.
+  defp key_label(path) when is_binary(path) do
+    if String.printable?(path) and byte_size(path) <= 4096 and
+         not String.contains?(path, ["\n", "-----BEGIN"]),
+       do: path,
+       else: "the configured :private_key (not a file path)"
+  end
+
+  defp key_label(_path), do: "the configured :private_key (not a string)"
+
   defp load_key(path, encrypted) do
-    with {:ok, pem} <- File.read(path),
-         {:error, _} <- Key.load_private(pem, password(encrypted)) do
-      {:error, :invalid_key}
+    with {:ok, pem} <- File.read(path) do
+      case Key.load_private(pem, password(encrypted)) do
+        {:ok, key} -> {:ok, key}
+        {:error, :key_too_short} -> {:error, :key_too_short}
+        {:error, _} -> {:error, :invalid_key}
+      end
     end
   end
 
@@ -107,6 +122,8 @@ defmodule FeatherAdapters.Transformers.DKIMSigner do
     ] ++ Keyword.take(opts, [:canonicalization, :headers])
   end
 
+  defp describe(:not_a_path), do: ":private_key must be the path of a PEM file"
+  defp describe(:key_too_short), do: "the RSA key is under 1024 bits, which verifiers refuse"
   defp describe(:invalid_key), do: "the key could not be read (wrong passphrase or format?)"
   defp describe(:algorithm_mismatch), do: ":algorithm does not match the key type"
   defp describe(:no_from), do: "the message has no From field"

@@ -107,6 +107,33 @@ defmodule FeatherAdapters.Transformers.AuthenticationResultsTest do
     assert String.contains?(out, ~s|header.i="foo bar"|)
   end
 
+  test "quotes a value with \"/\" or \":\", which a token can't hold" do
+    meta = %{
+      auth_results: [
+        %{method: :dkim, result: :pass, properties: [{"header.b", "ab/cd+ef"}, {"header.s", "a:b"}]}
+      ]
+    }
+
+    {out, _} = AuthenticationResults.transform_data(@msg, meta, %{}, authserv_id: "mx.example.com")
+    assert out =~ ~s|header.b="ab/cd+ef"|
+    assert out =~ ~s|header.s="a:b"|
+  end
+
+  test "a hostile d= loses its control and stray 8-bit bytes, and is cut short" do
+    meta = %{
+      auth_results: [
+        %{method: :dkim, result: :fail, properties: [{"header.d", <<"a", 0, "b", 0xFF>>}]},
+        %{method: :dkim, result: :fail, properties: [{"header.d", String.duplicate("x", 2000)}]}
+      ]
+    }
+
+    {out, _} = AuthenticationResults.transform_data(@msg, meta, %{}, authserv_id: "mx.example.com")
+    assert out =~ ~s|header.d="a?b?"|
+    refute out =~ <<0>>
+
+    for line <- String.split(out, "\r\n"), do: assert(byte_size(line) <= 998)
+  end
+
   describe "header injection" do
     # The comment carries the verifier's explanation, which can include an
     # `exp=` string from the sender's own DNS; properties and fields carry the

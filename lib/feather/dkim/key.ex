@@ -79,7 +79,12 @@ defmodule Feather.DKIM.Key do
   defp decode_entry(entry, password),
     do: {:ok, :public_key.pem_entry_decode(entry, to_charlist(password))}
 
-  defp classify_private(key) when elem(key, 0) == :RSAPrivateKey, do: {:ok, {:rsa, key}}
+  # A key this module's verifier would refuse is not used to sign either.
+  defp classify_private(key) when elem(key, 0) == :RSAPrivateKey do
+    if elem(key, 2) >= Bitwise.bsl(1, @min_rsa_bits - 1),
+      do: {:ok, {:rsa, key}},
+      else: {:error, :key_too_short}
+  end
 
   defp classify_private(key) when elem(key, 0) == :ECPrivateKey do
     case elem(key, 3) do
@@ -240,8 +245,9 @@ defmodule Feather.DKIM.Key do
     * `:timeout` — how long the default resolver may take, in ms.
       Default: #{@default_timeout}.
     * `:deadline` — the `System.monotonic_time(:millisecond)` after which
-      nothing is looked up (`:temperror`); a lookup near it is cut short.
-      For a caller that fetches several keys.
+      nothing is sent to DNS: a key is taken from the cache, or is
+      `:temperror`. A lookup near it is cut short. For a caller that
+      fetches several keys.
 
   Errors are those of `parse_record/1`, plus `:no_key`, `:temperror`
   and `:bad_selector` (the name is not a valid DNS name).
@@ -275,9 +281,9 @@ defmodule Feather.DKIM.Key do
     timeout = min(Keyword.get(opts, :timeout, @default_timeout), time_left(opts[:deadline]))
 
     cond do
-      timeout <= 0 -> {:error, :temperror}
-      resolver = opts[:resolver] -> resolver.(name)
-      true -> dns_txt(name, timeout)
+      resolver = opts[:resolver] -> if timeout > 0, do: resolver.(name), else: {:error, :temperror}
+      timeout > 0 -> dns_txt(name, timeout)
+      true -> dns_txt(name, 0, fn _name, _type, _timeout -> {:error, :timeout} end)
     end
   end
 
@@ -298,8 +304,11 @@ defmodule Feather.DKIM.Key do
   # ---- Default resolver -----------------------------------------------------
 
   # Through Feather.DNS, which caches the answer and bounds its cache.
-  defp dns_txt(name, timeout) do
+  # Past the deadline `resolver` sends nothing, so only a cached answer
+  # comes back.
+  defp dns_txt(name, timeout, resolver \\ nil) do
     opts = [timeout: timeout, max_ttl: @max_cache_ttl, max_negative_ttl: @negative_cache_ttl]
+    opts = if resolver, do: [{:resolver, resolver} | opts], else: opts
 
     case Feather.DNS.lookup(name, :txt, opts) do
       {:ok, []} -> {:error, :no_key}

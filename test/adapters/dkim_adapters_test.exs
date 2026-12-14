@@ -300,6 +300,37 @@ defmodule FeatherAdapters.DKIMAdaptersTest do
       refute log =~ "Alice"
     end
 
+    test "a :private_key that isn't a path is not logged, and doesn't raise", %{tmp_dir: dir} do
+      pem = :public_key.pem_encode([{:RSAPrivateKey, "secret-key-bytes", :not_encrypted}])
+
+      for bad <- [pem, {:rsa, :key}, %{key: 1}] do
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            opts = [selector: "sel", domain: "example.com", private_key: bad]
+            assert {@message, %{}} = DKIMSigner.transform_data(@message, %{}, nil, opts)
+          end)
+
+        assert log =~ "not signing with the configured :private_key"
+        refute log =~ "BEGIN"
+      end
+
+      _ = dir
+    end
+
+    test "refuses an RSA key under 1024 bits", %{tmp_dir: dir} do
+      key = :public_key.generate_key({:rsa, 512, 65_537})
+      path = Path.join(dir, "short.pem")
+      File.write!(path, :public_key.pem_encode([:public_key.pem_entry_encode(:RSAPrivateKey, key)]))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          opts = [selector: "sel", domain: "example.com", private_key: path]
+          assert {@message, %{}} = DKIMSigner.transform_data(@message, %{}, nil, opts)
+        end)
+
+      assert log =~ "under 1024 bits"
+    end
+
     test "honours :canonicalization", %{tmp_dir: dir, key: key} do
       {signed, _} = sign_with(dir, key, @message, canonicalization: {:simple, :simple})
       assert signed =~ "c=simple/simple;"

@@ -80,7 +80,9 @@ defmodule Feather.DKIM.TagList do
 
   @doc false
   # Removes all folding whitespace, for base64 values.
-  def strip_fws(str), do: Regex.replace(~r/[ \t\r\n]+/, str, "")
+  # One pass and no regex, as in Feather.DKIM.Canonicalization.
+  def strip_fws(str),
+    do: str |> :binary.split([" ", "\t", "\r", "\n"], [:global, :trim_all]) |> IO.iodata_to_binary()
 
-  defp blank?(str), do: Regex.match?(~r/\A[ \t\r\n]*\z/, str)
+  defp blank?(str), do: trim_fws(str) == ""
 end

@@ -29,18 +29,14 @@ defmodule Feather.DKIM.Canonicalization do
   def header(:relaxed, field) do
     [name, value] = :binary.split(field, ":")
 
-    name = name |> String.downcase() |> trim_wsp()
-
-    value =
-      value
-      |> :binary.replace("\r\n", "", [:global])
-      |> then(&Regex.replace(~r/[ \t]+/, &1, " "))
-      |> trim_wsp()
+    name = name |> String.downcase() |> collapse() |> strip_leading_space()
+    value = value |> :binary.replace("\r\n", "", [:global]) |> collapse() |> strip_leading_space()
 
     name <> ":" <> value <> "\r\n"
   end
 
-  defp trim_wsp(str), do: Regex.replace(~r/\A[ \t]+|[ \t]+\z/, str, "")
+  defp strip_leading_space(" " <> rest), do: rest
+  defp strip_leading_space(text), do: text
 
   # ---- Body -----------------------------------------------------------------
 
@@ -64,31 +60,42 @@ defmodule Feather.DKIM.Canonicalization do
   end
 
   def body(:relaxed, body) do
-    collapsed =
-      body
-      |> then(&Regex.replace(~r/[ \t]+/, &1, " "))
-      |> :binary.replace(" \r\n", "\r\n", [:global])
-      |> strip_trailing_space()
-
-    case strip_trailing_crlfs(collapsed) do
+    case strip_trailing_crlfs(collapse(body)) do
       "" -> ""
       trimmed -> trimmed <> "\r\n"
     end
   end
+
+  # Each run of SP and HTAB reduced to one space, and removed before a CRLF
+  # and at the end. One pass, building the result by appending: a global
+  # regex replace costs time and memory per match, and the sender chooses
+  # how many runs of whitespace there are.
+  defp collapse(text),
+    do: collapse(text, :binary.compile_pattern([" ", "\t", "\r\n"]), 0, <<>>, false)
+
+  defp collapse(text, pattern, pos, acc, space?) do
+    case :binary.match(text, pattern, scope: {pos, byte_size(text) - pos}) do
+      :nomatch ->
+        append(acc, binary_part(text, pos, byte_size(text) - pos), space?)
+
+      {at, len} ->
+        acc = append(acc, binary_part(text, pos, at - pos), space?)
+
+        if len == 2,
+          do: collapse(text, pattern, at + 2, <<acc::binary, "\r\n">>, false),
+          else: collapse(text, pattern, at + 1, acc, true)
+    end
+  end
+
+  defp append(acc, "", _space?), do: acc
+  defp append(acc, segment, true), do: <<acc::binary, " ", segment::binary>>
+  defp append(acc, segment, false), do: <<acc::binary, segment::binary>>
 
   defp strip_trailing_crlfs(body) do
     size = byte_size(body)
 
     if size >= 2 and binary_part(body, size - 2, 2) == "\r\n",
       do: strip_trailing_crlfs(binary_part(body, 0, size - 2)),
-      else: body
-  end
-
-  defp strip_trailing_space(body) do
-    size = byte_size(body)
-
-    if size >= 1 and :binary.last(body) == ?\s,
-      do: binary_part(body, 0, size - 1),
       else: body
   end
 

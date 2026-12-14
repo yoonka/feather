@@ -348,7 +348,7 @@ defmodule Feather.DKIMTest do
           "bh=YQ==; b=YQ==; " <> tag <> "\r\n" <> @message
       end
 
-      for tag <- ["l=" <> digits, "t=" <> digits, "x=" <> digits, "t=+1", "l=-1", "z=a#{spaces}b"] do
+      for tag <- ["l=" <> digits, "t=" <> digits, "x=" <> digits, "t=+1", "l=-1", "l=1 2", "z=a#{spaces}b"] do
         {micros, results} = :timer.tc(fn -> verify(field.(tag), %{}) end)
         assert [%Result{result: :permerror}] = results
         assert micros < 2_000_000
@@ -369,14 +369,96 @@ defmodule Feather.DKIMTest do
     test ":timeout covers all the key lookups together", %{rsa: key} do
       signed = Enum.reduce(1..5, @message, fn n, m -> sign!(m, key, selector: "s#{n}") end)
 
+      calls = :counters.new(1, [])
+
       slow = fn _ ->
+        :counters.add(calls, 1, 1)
         Process.sleep(60)
         {:error, :temperror}
       end
 
-      {micros, results} = :timer.tc(fn -> DKIM.verify(signed, resolver: slow, timeout: 100) end)
+      results = DKIM.verify(signed, resolver: slow, timeout: 100)
       assert Enum.map(results, & &1.result) == List.duplicate(:temperror, 5)
-      assert micros < 250_000
+      # 60 ms each against 100 ms in all: a slow machine makes fewer, never more.
+      assert :counters.get(calls, 1) <= 2
+    end
+
+    test "a slow domain does not use up the time of one aligned with From", %{rsa: key} do
+      # The author's signature, with one on top from a domain whose DNS hangs.
+      signed =
+        @message
+        |> sign!(key)
+        |> sign!(key, domain: "silent.example", selector: "s")
+
+      records = records_for(key)
+
+      resolver = fn
+        "s._domainkey.silent.example" ->
+          Process.sleep(150)
+          {:error, :temperror}
+
+        name ->
+          resolver(records).(name)
+      end
+
+      assert [
+               %Result{domain: "silent.example", result: :temperror},
+               %Result{domain: "example.com", result: :pass}
+             ] = DKIM.verify(signed, resolver: resolver, timeout: 100)
+    end
+
+    test "hashing and RSA don't count towards :timeout", %{rsa: key} do
+      # A body that takes a while to canonicalize, and a fast lookup.
+      big = @message <> String.duplicate("a \t b  c\r\n", 300_000)
+      signed = sign!(big, key)
+
+      assert [%Result{result: :pass}] = verify(signed, records_for(key), timeout: 1)
+    end
+
+    test "a signature field over 8 KB is a permerror, without parsing it" do
+      field =
+        "DKIM-Signature: v=1; a=rsa-sha256; d=example.com; s=sel; h=from; bh=YQ==; b=YQ==; q=" <>
+          String.duplicate(":", 1_000_000) <> "\r\n"
+
+      {micros, results} = :timer.tc(fn -> verify(field <> @message, %{}) end)
+      assert [%Result{result: :permerror, reason: :signature_too_long}] = results
+      assert micros < 1_000_000
+    end
+
+    test ":only_domains examines a bounded number of fields" do
+      field = "DKIM-Signature: v=1; a=rsa-sha256; d=other.example; s=sel; h=from; bh=YQ==; b=YQ==\r\n"
+      raw = String.duplicate(field, 100_000) <> @message
+      seen = :counters.new(1, [])
+
+      DKIM.verify(raw,
+        resolver: resolver(%{}),
+        only_domains: fn _ ->
+          :counters.add(seen, 1, 1)
+          false
+        end
+      )
+
+      assert :counters.get(seen, 1) == 50
+    end
+
+    test "a feather session accepts the signed header: no folded line looks like a field",
+         %{rsa: key} do
+      headers = ~w(from to subject date message-id mime-version content-type reply-to cc)
+
+      raw =
+        "From: a@example.com\r\nTo: b@example.org\r\nSubject: s\r\nDate: d\r\n" <>
+          "Message-ID: <1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n" <>
+          "Reply-To: c@example.com\r\nCc: d@example.org\r\n\r\nbody\r\n"
+
+      signed = sign!(raw, key, headers: headers)
+      [field | _] = String.split(signed, "\r\nFrom:")
+
+      for line <- String.split(field, "\r\n") do
+        refute line =~ ~r/\A[ \t]+[A-Za-z][A-Za-z0-9\-]*:\s/, line
+      end
+
+      assert field =~ "h=from:to:subject:"
+      assert [%Result{result: :pass}] = verify(signed, records_for(key))
     end
 
     test "checks at most :max_signatures fields", %{rsa: key} do

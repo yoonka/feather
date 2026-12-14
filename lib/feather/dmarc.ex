@@ -27,7 +27,7 @@ defmodule Feather.DMARC do
   @spec from_domain(binary()) ::
           {:ok, String.t()} | {:error, :no_from | :multiple_from | :bad_from}
   def from_domain(message) do
-    case from_fields(message, nil, []) do
+    case from_fields(message) do
       [] -> {:error, :no_from}
       [value] -> domain_of_field(value)
       _ -> {:error, :multiple_from}
@@ -104,46 +104,13 @@ defmodule Feather.DMARC do
 
   # ---- the From field --------------------------------------------------------
 
-  # The unfolded values of the From fields, line by line up to the first
-  # empty one. `current` is the value of the From field being read, if any.
-  defp from_fields(message, current, found) do
-    {line, rest} =
-      case :binary.split(message, "\n") do
-        [line, rest] -> {line, rest}
-        [line] -> {line, nil}
-      end
-
-    # One CR, as `Feather.DKIM.Message` takes it: a line of CR alone is not
-    # the end of the header.
-    line = String.replace_suffix(line, "\r", "")
-
-    {current, found} =
-      cond do
-        current != nil and String.starts_with?(line, [" ", "\t"]) ->
-          {[current, " ", line], found}
-
-        value = from_value(line) ->
-          {value, flush(current, found)}
-
-        true ->
-          {nil, flush(current, found)}
-      end
-
-    if line == "" or rest == nil,
-      do: flush(current, found),
-      else: from_fields(rest, current, found)
-  end
-
-  defp flush(nil, found), do: found
-  defp flush(value, found), do: [IO.iodata_to_binary(value) | found]
-
-  # Whitespace before the colon is obsolete syntax (RFC 5322 §4.5) that
-  # DKIM verifiers and mail clients accept.
-  defp from_value(line) do
-    case Regex.run(~r/\Afrom[ \t]*:(.*)\z/is, line) do
-      [_, value] -> value
-      nil -> nil
-    end
+  # The unfolded values of the From fields, read by `Feather.DKIM.Message`
+  # so that DMARC judges the same From fields that DKIM signatures cover.
+  defp from_fields(message) do
+    message
+    |> Feather.DKIM.Message.parse()
+    |> Feather.DKIM.Message.fields("from")
+    |> Enum.map(&(&1 |> Feather.DKIM.Message.value() |> :binary.replace("\r\n", "", [:global])))
   end
 
   defp domain_of_field(value) do
