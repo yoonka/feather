@@ -64,7 +64,75 @@ defmodule FeatherAdapters.DMARCArcOverrideTest do
     end
   end
 
+  describe "Feather.ARC.Set.strict_results/1" do
+    test "a plain AAR reads as results/1 does" do
+      set = %Set{authentication_results: @list_ar}
+      assert Set.strict_results(set) == {:ok, Set.results(set)}
+    end
+
+    test "anything odd is an error" do
+      for aar <- [
+            # An unbalanced comment or quote after the pass hides what follows.
+            "mx.example; dmarc=pass header.from=bank.example (; dmarc=fail header.from=bank.example",
+            ~s(mx.example; dmarc=pass header.from=bank.example x="; dmarc=fail),
+            "mx.example; dmarc=pass header.from=bank.example ) x",
+            "mx.example; dmarc = fail header.from=bank.example; dmarc=pass header.from=bank.example",
+            "mx.example; dmarc=pass header.from=evil.example header.from=bank.example",
+            "mx.example; dmarc= header.from=bank.example",
+            "mx.example; dmarc=pass header.from=bank.example; " <> String.duplicate("x=y ", 1100)
+          ] do
+        assert Set.strict_results(%Set{authentication_results: aar}) == :error, aar
+      end
+    end
+  end
+
+  describe "Feather.ARC.trusted_sealers!/1" do
+    test "a list of domain names, nothing else" do
+      assert ARC.trusted_sealers!(["google.com"]) == ["google.com"]
+      assert ARC.trusted_sealers!([]) == []
+
+      for bad <- ["google.com", [:google], [""], nil] do
+        assert_raise ArgumentError, fn -> ARC.trusted_sealers!(bad) end
+      end
+
+      assert_raise ArgumentError, fn ->
+        FeatherAdapters.AuthResults.DMARC.init_session(trusted_arc_sealers: "google.com")
+      end
+
+      assert_raise ArgumentError, fn ->
+        FeatherAdapters.SpamFilters.DMARC.init_filter(trusted_arc_sealers: "google.com")
+      end
+    end
+  end
+
   describe "Feather.ARC.trusted_dmarc_pass/3" do
+    test "an odd AAR from the trusted sealer waives nothing", ctx do
+      odd = @list_ar <> " (; dmarc=fail header.from=bank.example"
+      result = ctx |> sealed(odd) |> chain(ctx)
+
+      assert %ARC.Result{result: :pass} = result
+      assert :error = ARC.trusted_dmarc_pass(result, ["lists.example.org"], "bank.example")
+    end
+
+    test "a failed chain is refused before any AAR is read" do
+      # A huge AAR in a set whose seal names a trusted domain.
+      set = %Set{
+        instance: 1,
+        seal_domain: "lists.example.org",
+        authentication_results:
+          "mx; dmarc=pass header.from=bank.example " <> String.duplicate("a", 2_000_000),
+        ams: %{length: nil, headers: ["from"]}
+      }
+
+      chain = %ARC.Result{result: :fail, sets: [set], temperror: false}
+
+      {micros, result} =
+        :timer.tc(fn -> ARC.trusted_dmarc_pass(chain, ["lists.example.org"], "bank.example") end)
+
+      assert result == :error
+      assert micros < 50_000
+    end
+
     test "a trusted sealer that recorded dmarc=pass for this From domain", ctx do
       result = ctx |> sealed() |> chain(ctx)
 

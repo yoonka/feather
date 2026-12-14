@@ -75,7 +75,7 @@ defmodule FeatherAdapters.AuthResults.DMARC do
     %{
       timeout: Keyword.get(opts, :timeout, @default_timeout),
       policy_override: Keyword.get(opts, :policy_override),
-      trusted_arc_sealers: Keyword.get(opts, :trusted_arc_sealers, []),
+      trusted_arc_sealers: Feather.ARC.trusted_sealers!(Keyword.get(opts, :trusted_arc_sealers, [])),
       lookup: Keyword.get(opts, :lookup, &lookup_dmarc/2),
       arc_opts:
         [timeout: Keyword.get(opts, :timeout, @default_timeout)] ++

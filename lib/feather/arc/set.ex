@@ -68,6 +68,64 @@ defmodule Feather.ARC.Set do
 
   def results(_set), do: []
 
+  # An AAR longer than this is not read strictly: a waiver needs a short,
+  # plain AAR, and reading costs time per byte.
+  @max_strict_bytes 4_096
+
+  @doc """
+  `results/1`, for an AAR that must be read exactly: `{:ok, results}`
+  only when nothing in it is odd, otherwise `:error`. Odd means longer
+  than #{@max_strict_bytes} bytes, an unbalanced quote or comment, a
+  stray `=` (`dmarc = fail`), a result without a method or value, or a
+  property given twice. `Feather.ARC.trusted_dmarc_pass/3` waives
+  nothing on such an AAR, whoever wrote it.
+  """
+  @spec strict_results(t()) :: {:ok, [{String.t(), String.t(), map()}]} | :error
+  def strict_results(%__MODULE__{authentication_results: payload} = set)
+      when is_binary(payload) and byte_size(payload) <= @max_strict_bytes do
+    with true <- balanced?(payload, 0, false),
+         [_authserv_id | resinfos] <- payload |> strip_comments() |> split_unquoted([";"]),
+         true <- Enum.all?(resinfos, &plain_resinfo?/1) do
+      {:ok, results(set)}
+    else
+      _ -> :error
+    end
+  end
+
+  def strict_results(_set), do: :error
+
+  defp plain_resinfo?(text) do
+    case split_unquoted(text, [" ", "\t", "\r", "\n"]) do
+      [method_result | props] = tokens ->
+        keys = Enum.map(props, &(&1 |> String.split("=", parts: 2) |> hd() |> String.downcase()))
+
+        Enum.all?(tokens, &well_formed_token?/1) and
+          match?([_, _], String.split(method_result, "=", parts: 2)) and
+          length(Enum.uniq(keys)) == length(keys)
+
+      [] ->
+        false
+    end
+  end
+
+  # name=value, both non-empty.
+  defp well_formed_token?(token) do
+    case String.split(token, "=", parts: 2) do
+      [k, v] -> k != "" and v != ""
+      _ -> false
+    end
+  end
+
+  # Quotes closed and comments balanced, with backslash escapes.
+  defp balanced?(<<>>, depth, quoted), do: depth == 0 and not quoted
+  defp balanced?(<<"\\", _c, rest::binary>>, d, q), do: balanced?(rest, d, q)
+  defp balanced?(<<"\\">>, _d, _q), do: false
+  defp balanced?(<<?", rest::binary>>, 0, q), do: balanced?(rest, 0, not q)
+  defp balanced?(<<?(, rest::binary>>, d, false), do: balanced?(rest, d + 1, false)
+  defp balanced?(<<?), _rest::binary>>, 0, false), do: false
+  defp balanced?(<<?), rest::binary>>, d, false), do: balanced?(rest, d - 1, false)
+  defp balanced?(<<_c, rest::binary>>, d, q), do: balanced?(rest, d, q)
+
   defp resinfo(text) do
     case split_unquoted(text, [" ", "\t", "\r", "\n"]) do
       [method_result | props] ->

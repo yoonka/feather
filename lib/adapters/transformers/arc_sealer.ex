@@ -97,6 +97,11 @@ defmodule FeatherAdapters.Transformers.ARCSealer do
         Logger.info("ARC: not sealing; the chain is already marked failed")
         {raw, meta}
 
+      # Any sender can send a broken chain, so this is no error of ours.
+      {:error, :chain_changed} ->
+        Logger.info("ARC: not sealing: #{SigningKey.describe(:chain_changed)}")
+        {raw, meta}
+
       {:error, reason} ->
         not_sealing(key_path, SigningKey.describe(reason))
         {raw, meta}

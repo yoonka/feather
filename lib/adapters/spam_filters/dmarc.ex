@@ -100,7 +100,7 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
       scores: Map.merge(@default_scores, Keyword.get(opts, :scores, %{})),
       timeout: Keyword.get(opts, :timeout, @default_timeout),
       lookup: Keyword.get(opts, :lookup, &lookup_dmarc/2),
-      trusted_arc_sealers: Keyword.get(opts, :trusted_arc_sealers, []),
+      trusted_arc_sealers: Feather.ARC.trusted_sealers!(Keyword.get(opts, :trusted_arc_sealers, [])),
       dkim_opts:
         [timeout: Keyword.get(opts, :timeout, @default_timeout)] ++
           Keyword.take(opts, [:resolver, :now])

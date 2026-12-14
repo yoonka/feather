@@ -87,6 +87,29 @@ defmodule Feather.ARC do
   # ---- Trusted sealers -------------------------------------------------------
 
   @doc """
+  Checks a `:trusted_arc_sealers` option: a list of domain names.
+  Raises `ArgumentError` on anything else, such as a bare string, which
+  would otherwise never match and waive nothing without a word.
+  """
+  @spec trusted_sealers!(term()) :: [String.t()]
+  def trusted_sealers!(sealers) when is_list(sealers) do
+    if Enum.all?(sealers, &(is_binary(&1) and &1 != "")),
+      do: sealers,
+      else:
+        raise(
+          ArgumentError,
+          ":trusted_arc_sealers must be a list of domain names, got: #{inspect(sealers)}"
+        )
+  end
+
+  def trusted_sealers!(other),
+    do:
+      raise(
+        ArgumentError,
+        ":trusted_arc_sealers must be a list of domain names, got: #{inspect(other)}"
+      )
+
+  @doc """
   Finds a trusted intermediary's word that the message passed DMARC.
 
   Returns `{:ok, set}` for the newest `Feather.ARC.Set` that:
@@ -98,7 +121,12 @@ defmodule Feather.ARC do
       fields, so a set can be copied onto any other message, and the
       chain continued from there;
     * records one DMARC result in its AAR: `dmarc=pass`, with
-      `header.from` equal to `from_domain`.
+      `header.from` equal to `from_domain`. The AAR is read with
+      `Feather.ARC.Set.strict_results/1`: anything odd in it (an
+      unbalanced quote or comment, `dmarc = fail`, a property given
+      twice, more than 4 KB) and the set doesn't count.
+
+  A chain that failed for good returns `:error` before any AAR is read.
 
   So the trusted sealer is the one that handed the message over, or else
   nothing it signed was changed after it.
@@ -113,6 +141,9 @@ defmodule Feather.ARC do
   """
   @spec trusted_dmarc_pass(Result.t() | nil, [String.t()], String.t()) ::
           {:ok, Set.t()} | :temperror | :error
+  def trusted_dmarc_pass(%Result{result: :fail, temperror: false}, _trusted, _from_domain),
+    do: :error
+
   def trusted_dmarc_pass(%Result{} = chain, [_ | _] = trusted, from_domain) do
     from_domain = String.downcase(from_domain)
     trusted = Enum.map(trusted, &(&1 |> String.downcase() |> String.trim_trailing(".")))
@@ -141,8 +172,15 @@ defmodule Feather.ARC do
 
   defp signs_whole_message?(%Set{ams: ams}), do: is_nil(ams.length) and "from" in ams.headers
 
+  # Read strictly: anything odd in the AAR means no waiver.
   defp dmarc_pass?(set, from_domain) do
-    case for {"dmarc", _, _} = result <- Set.results(set), do: result do
+    results =
+      case Set.strict_results(set) do
+        {:ok, results} -> results
+        :error -> []
+      end
+
+    case for {"dmarc", _, _} = result <- results, do: result do
       [{"dmarc", "pass", %{"header.from" => from}}] -> String.downcase(from) == from_domain
       _ -> false
     end
@@ -324,7 +362,9 @@ defmodule Feather.ARC do
       |> Enum.reject(&(&1 in @unsignable))
 
     oversign =
-      opts |> Keyword.get(:oversign, ["from"]) |> Enum.reject(&(String.downcase(&1) in @unsignable))
+      opts
+      |> Keyword.get(:oversign, ["from"])
+      |> Enum.reject(&(String.downcase(&1) in @unsignable))
 
     names =
       Feather.DKIM.header_names(message, Keyword.merge(opts, headers: wanted, oversign: oversign))
