@@ -84,11 +84,20 @@ defmodule FeatherAdapters.AuthResults do
     end)
   end
 
+  # Longest value written; see limit/2.
+  @max_value_bytes 255
+
   defp quote_if_needed(v) do
     # Values come from remote input (envelope sender, HELO, SPF exp=
     # text). A CR or LF reaching the header block would end the field and
     # let that input inject headers of its own, so collapse them.
-    str = v |> to_string() |> String.replace(~r/[\r\n]+/, " ") |> String.trim()
+    str =
+      v
+      |> to_string()
+      |> String.replace(~r/[\r\n]+/, " ")
+      |> String.trim()
+      |> printable()
+      |> limit(@max_value_bytes)
 
     # An RFC 8601 value is an RFC 2045 token (so no ":", "/" or "=") or
     # quoted; "@" may stand in an address.
@@ -97,6 +106,38 @@ defmodule FeatherAdapters.AuthResults do
     else
       "\"" <> String.replace(str, ~r/(["\\])/, "\\\\\\1") <> "\""
     end
+  end
+
+  # Values come from the sender (d=, s=, the envelope): control characters
+  # become "?", and so do 8-bit bytes that aren't UTF-8.
+  defp printable(str) do
+    utf8? = String.valid?(str)
+
+    for <<byte <- str>>, into: <<>> do
+      cond do
+        byte < 0x20 or byte == 0x7F -> "?"
+        byte >= 0x80 and not utf8? -> "?"
+        true -> <<byte>>
+      end
+    end
+  end
+
+  # At most `max` bytes, cut between characters: a 2,000-character d= would
+  # otherwise make a line longer than the 998 octets SMTP allows.
+  defp limit(str, max) when byte_size(str) <= max, do: str
+
+  defp limit(str, max) do
+    str
+    |> String.codepoints()
+    |> Enum.reduce_while({0, []}, fn cp, {size, acc} ->
+      if size + byte_size(cp) > max - 3,
+        do: {:halt, {size, acc}},
+        else: {:cont, {size + byte_size(cp), [cp | acc]}}
+    end)
+    |> elem(1)
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+    |> Kernel.<>("...")
   end
 
   @doc """

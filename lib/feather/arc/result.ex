@@ -11,7 +11,9 @@ defmodule Feather.ARC.Result do
       chain or it could not be read)
     * `:oldest_pass` — on pass, the instance of the oldest
       ARC-Message-Signature that still validates, or 0 when all do
-      (§5.2 step 5): how far back the message is unchanged
+      (§5.2 step 5): how far back the message is unchanged. Only the ten
+      sets below the newest are examined; when they all validate and
+      there are more, it is the lowest of them
     * `:temperror` — the result may be better on another try: a DNS
       failure while fetching a key decided `:result` or `:oldest_pass`
     * `:sets` — the `Feather.ARC.Set`s, oldest first, when the chain's

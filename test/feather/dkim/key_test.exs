@@ -90,6 +90,8 @@ defmodule Feather.DKIM.KeyTest do
     test "errors" do
       assert Key.parse_record("v=DKIM1; p=") == {:error, :key_revoked}
       assert Key.parse_record("v=DKIM2; p=" <> @rsa_p) == {:error, :key_syntax}
+      # An empty tag (";;") is not a tag-spec (RFC 6376 §3.2).
+      assert Key.parse_record("v=DKIM1;; p=" <> @rsa_p) == {:error, :key_syntax}
       assert Key.parse_record("v=DKIM1; k=rsa") == {:error, :key_syntax}
       assert Key.parse_record("v=DKIM1; p=!!!") == {:error, :key_syntax}
       assert Key.parse_record("k=dsa; p=" <> @rsa_p) == {:error, :unsupported_key_type}
@@ -145,5 +147,28 @@ defmodule Feather.DKIM.KeyTest do
       assert Key.fetch("example.com", "x\r\nInjected", resolver: fn _ -> flunk("queried") end) ==
                {:error, :bad_selector}
     end
+  end
+end
+
+defmodule Feather.DKIM.KeyCacheTest do
+  # Feather.Storage is a single named table, shared with Feather.DNSTest.
+  use ExUnit.Case, async: false
+
+  alias Feather.DKIM.Key
+
+  setup do
+    start_supervised!(Feather.Storage)
+    :ok
+  end
+
+  test "past the :deadline, a key still comes from the cache" do
+    {:rsa, private} = {:rsa, :public_key.generate_key({:rsa, 1024, 65_537})}
+    record = Key.record({:rsa, private})
+    Feather.Storage.put("dns:txt:sel._domainkey.cached.example", {:ok, [record]}, ttl: 60)
+    past = System.monotonic_time(:millisecond) - 1
+
+    assert {:ok, %Key{type: :rsa}} = Key.fetch("cached.example", "sel", deadline: past)
+    # Not cached: nothing is sent, and the key is unavailable.
+    assert Key.fetch("uncached.example", "sel", deadline: past) == {:error, :temperror}
   end
 end

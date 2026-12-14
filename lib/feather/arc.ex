@@ -36,6 +36,9 @@ defmodule Feather.ARC do
   @max_sets 50
   @default_timeout 5_000
   @line_width 76
+  # Sets below the newest whose AMS oldest-pass checks, at most: a valid
+  # chain of 50 would otherwise cost 99 key lookups at names it chose.
+  @max_oldest_pass_sets 10
 
   # RFC 8617 §4.1.2: never covered by an AMS.
   @unsignable ~w(authentication-results arc-authentication-results arc-message-signature arc-seal)
@@ -48,8 +51,9 @@ defmodule Feather.ARC do
 
     * `:resolver` — key lookup, see `Feather.DKIM.Key.fetch/3`
     * `:timeout` — how long the key lookups may take, all together, in
-      ms. A key not fetched by then counts as missing. Default:
-      #{@default_timeout}
+      ms. Only time spent looking up counts, not hashing or RSA. Once it
+      is spent, keys still come from the cache; a key that is not there
+      counts as missing. Default: #{@default_timeout}
     * `:now` — Unix time, for `x=`
   """
   @spec verify(binary() | Message.t(), keyword()) :: Result.t()
@@ -58,9 +62,11 @@ defmodule Feather.ARC do
   def verify(raw, opts) when is_binary(raw), do: verify(Message.parse(raw), opts)
 
   def verify(%Message{} = message, opts) do
-    # A chain of 50 sets may need 100 keys, all from names of its choosing.
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
-    opts = Keyword.put_new(opts, :deadline, System.monotonic_time(:millisecond) + timeout)
+    # A chain of 50 sets may need 60 keys, all from names of its choosing.
+    # The budget is shared by every lookup of this call.
+    budget = :atomics.new(1, signed: true)
+    :atomics.put(budget, 1, Keyword.get(opts, :timeout, @default_timeout))
+    opts = Keyword.put(opts, :budget, budget)
 
     fields = %{
       aar: Message.fields(message, "arc-authentication-results"),
@@ -547,6 +553,7 @@ defmodule Feather.ARC do
   defp verify_signatures(message, sets, opts) do
     latest = List.last(sets)
     now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:second) end)
+    opts = Keyword.put(opts, :body_hashes, body_hashes(message, sets))
 
     # §5.2 step 4.
     case verify_ams(message, latest, now, opts) do
@@ -576,14 +583,42 @@ defmodule Feather.ARC do
 
   # §5.2 step 5: the lowest instance from which every AMS up to N-1
   # still validates, or 0 when all do; and whether a DNS failure ended it.
+  # Only the #{@max_oldest_pass_sets} sets below the newest are examined;
+  # when they all validate and there are more, the lowest examined
+  # instance is the answer.
   defp oldest_pass(message, sets, now, opts) do
-    sets
-    |> Enum.reverse()
-    |> tl()
-    |> Enum.find_value({0, false}, fn set ->
+    older = sets |> Enum.reverse() |> tl()
+    examined = Enum.take(older, @max_oldest_pass_sets)
+
+    default =
+      if length(older) > @max_oldest_pass_sets,
+        do: {List.last(examined).instance, false},
+        else: {0, false}
+
+    Enum.find_value(examined, default, fn set ->
       case verify_ams(message, set, now, opts) do
         :ok -> nil
         {:error, reason} -> {set.instance + 1, reason == :temperror}
+      end
+    end)
+  end
+
+  # The body hash of every {body canonicalization, l=} the AMSes use: the
+  # body is canonicalized once per canonicalization and hashed once per
+  # pair, however many sets share them.
+  defp body_hashes(message, sets) do
+    pairs = sets |> Enum.map(&{elem(&1.ams.canonicalization, 1), &1.ams.length}) |> Enum.uniq()
+
+    canonical =
+      pairs
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.uniq()
+      |> Map.new(&{&1, Canonicalization.body(&1, message.body)})
+
+    Map.new(pairs, fn {bc, l} = pair ->
+      case truncate(Map.fetch!(canonical, bc), l) do
+        {:ok, body} -> {pair, Crypto.hash(body)}
+        {:error, reason} -> {pair, {:error, reason}}
       end
     end)
   end
@@ -658,11 +693,10 @@ defmodule Feather.ARC do
 
   defp verify_ams(message, %Set{ams: ams}, now, opts) do
     {hc, bc} = ams.canonicalization
-    body = Canonicalization.body(bc, message.body)
 
     with :ok <- expiration(ams.expiration, now),
-         {:ok, body} <- truncate(body, ams.length),
-         true <- Crypto.hash(body) == ams.body_hash || {:error, :body_hash_mismatch},
+         hash when is_binary(hash) <- Map.fetch!(opts[:body_hashes], {bc, ams.length}),
+         true <- hash == ams.body_hash || {:error, :body_hash_mismatch},
          {:ok, key} <- fetch_key(ams.domain, ams.selector, ams.algorithm, opts) do
       fields = Message.select(message, ams.headers, [ams.field])
       data = Canonicalization.header_data(hc, fields, ams.field)
@@ -746,11 +780,21 @@ defmodule Feather.ARC do
 
   # ---- Shared ---------------------------------------------------------------
 
-  # §5.2.1: every error is permanent, DNS failures included.
+  # §5.2.1: every error is permanent, DNS failures included. The lookup
+  # gets what is left of the budget, and only its own time is taken off.
   defp fetch_key(domain, selector, algorithm, opts) do
-    with {:ok, key} <- Key.fetch(domain, selector, opts) do
+    with {:ok, key} <- timed_fetch(domain, selector, opts) do
       if Key.usable?(key, algorithm), do: {:ok, key}, else: {:error, :inapplicable_key}
     end
+  end
+
+  defp timed_fetch(domain, selector, opts) do
+    budget = opts[:budget]
+    started = System.monotonic_time(:millisecond)
+    deadline = started + max(:atomics.get(budget, 1), 0)
+    result = Key.fetch(domain, selector, Keyword.put(opts, :deadline, deadline))
+    :atomics.sub(budget, 1, System.monotonic_time(:millisecond) - started)
+    result
   end
 
   defp base64(value) do

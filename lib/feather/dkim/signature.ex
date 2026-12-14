@@ -54,13 +54,22 @@ defmodule Feather.DKIM.Signature do
 
   @required ~w(v a b bh d h s)
 
+  # A field this long is not parsed: an RSA-4096 signature with a long h=
+  # is well under it, and parsing costs time per byte.
+  @max_field_bytes 8_192
+
+  @doc false
+  def max_field_bytes, do: @max_field_bytes
+
   @doc """
   Parses a `DKIM-Signature:` field text. Errors are atoms naming the
-  problem (`:malformed_signature`, `:missing_tag`, `:bad_version`,
+  problem (`:malformed_signature`, `:signature_too_long`, `:missing_tag`, `:bad_version`,
   `:unsupported_algorithm`, `:from_not_signed`, `:identity_mismatch`,
   ...); all of them are `permerror` results.
   """
   @spec parse(binary()) :: {:ok, t()} | {:error, atom()}
+  def parse(field) when byte_size(field) > @max_field_bytes, do: {:error, :signature_too_long}
+
   def parse(field) do
     with {:ok, tags} <- tags(field),
          :ok <- require_tags(tags),
@@ -151,11 +160,12 @@ defmodule Feather.DKIM.Signature do
   end
 
   # Digits only, and no more than RFC 6376 §3.5 allows: String.to_integer
-  # raises on a number of a few million digits.
+  # raises on a number of a few million digits. Whitespace may surround
+  # the number but not split it: "l=1 2" is not 12.
   defp optional_int(nil, _max_digits), do: {:ok, nil}
 
   defp optional_int(value, max_digits) do
-    digits = TagList.strip_fws(value)
+    digits = TagList.trim_fws(value)
 
     if byte_size(digits) <= max_digits and Regex.match?(~r/\A[0-9]+\z/, digits),
       do: {:ok, String.to_integer(digits)},

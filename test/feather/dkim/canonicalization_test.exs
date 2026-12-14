@@ -132,4 +132,19 @@ defmodule Feather.DKIM.CanonicalizationTest do
       assert TagList.parse("1a=1") == {:error, :invalid_tag_name}
     end
   end
+
+  describe "cost" do
+    test "relaxed canonicalization is linear, whatever the whitespace" do
+      # 4 MB of single-letter words: two million runs of whitespace.
+      for body <- [String.duplicate("a ", 2_000_000), String.duplicate("a \t b  \r\n", 400_000)] do
+        {micros, _} = :timer.tc(fn -> Feather.DKIM.Canonicalization.body(:relaxed, body) end)
+        # Linear takes a fraction of a second; per-match regex work took seconds.
+        assert micros < 5_000_000
+      end
+
+      header = "Subject:" <> String.duplicate(" a\t", 500_000) <> "\r\n"
+      {micros, _} = :timer.tc(fn -> Feather.DKIM.Canonicalization.header(:relaxed, header) end)
+      assert micros < 5_000_000
+    end
+  end
 end

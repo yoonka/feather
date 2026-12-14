@@ -74,7 +74,7 @@ defmodule FeatherAdapters.Transformers.DKIMSigner do
   end
 
   defp not_signing(key_path, why) do
-    Logger.error("DKIM: not signing with #{key_path}: #{why}")
+    Logger.error("DKIM: not signing with #{SigningKey.label(key_path)}: #{why}")
   end
 
   defp sign_opts(opts, key) do

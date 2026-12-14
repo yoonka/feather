@@ -71,7 +71,10 @@ defmodule Feather.ARCTest do
     end
 
     flush.(flush, 0)
-    assert %{result: :fail, reason: {:seal_invalid, 5, :no_key}} = ARC.verify(raw, resolver: broken)
+
+    assert %{result: :fail, reason: {:seal_invalid, 5, :no_key}} =
+             ARC.verify(raw, resolver: broken)
+
     # The newest AMS, the newest seal, and the seal that failed.
     assert flush.(flush, 0) == 3
 
@@ -79,6 +82,35 @@ defmodule Feather.ARCTest do
     {micros, result} = :timer.tc(fn -> ARC.verify(raw, resolver: slow, timeout: 120) end)
     assert %{result: :fail} = result
     assert micros < 400_000
+  end
+
+  test "hashing doesn't use up :timeout, and the body is hashed once per canonicalization" do
+    {:ok, key} = Key.ed25519_private(:crypto.strong_rand_bytes(32))
+    big = @message <> String.duplicate("a \t b  c\r\n", 200_000)
+    raw = Enum.reduce(1..6, big, fn n, m -> Sealer.seal(m, key, "d#{n}.example") end)
+
+    # Lookups are instant; canonicalizing the body takes longer than 5 ms.
+    resolver = fn _name -> {:ok, [Key.record(key)]} end
+    assert %{result: :pass, oldest_pass: 0} = ARC.verify(raw, resolver: resolver, timeout: 5)
+  end
+
+  test "oldest-pass examines at most ten sets below the newest" do
+    {:ok, key} = Key.ed25519_private(:crypto.strong_rand_bytes(32))
+    raw = Enum.reduce(1..13, @message, fn n, m -> Sealer.seal(m, key, "d#{n}.example") end)
+    calls = :counters.new(1, [])
+
+    resolver = fn _name ->
+      :counters.add(calls, 1, 1)
+      {:ok, [Key.record(key)]}
+    end
+
+    # Sets 12 down to 3 validate; 2 and 1 aren't looked at.
+    assert %{result: :pass, oldest_pass: 3} = ARC.verify(raw, resolver: resolver)
+    # The newest AMS, 13 seals, 10 older AMSes.
+    assert :counters.get(calls, 1) == 24
+
+    short = Enum.reduce(1..11, @message, fn n, m -> Sealer.seal(m, key, "d#{n}.example") end)
+    assert %{result: :pass, oldest_pass: 0} = ARC.verify(short, resolver: resolver)
   end
 
   test "an absurd i= is no reason to raise" do

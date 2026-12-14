@@ -110,7 +110,7 @@ defmodule FeatherAdapters.Transformers.ARCSealer do
   end
 
   defp not_sealing(key_path, why) do
-    Logger.error("ARC: not sealing with #{key_path}: #{why}")
+    Logger.error("ARC: not sealing with #{SigningKey.label(key_path)}: #{why}")
   end
 
   # The chain AuthResults.ARC validated on arrival. Without it, or when
