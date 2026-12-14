@@ -115,13 +115,13 @@ defmodule FeatherAdapters.SpamFilters.DMARCTest do
     test "a signature by the From domain aligns", ctx do
       signed = "ceo@bank.example" |> message() |> sign(ctx.bank, "bank.example")
 
-      assert {:ham, 0.0, [:dmarc_pass]} = classify(signed, ctx.resolver, "v=DMARC1; p=reject")
+      assert {:ham, +0.0, [:dmarc_pass]} = classify(signed, ctx.resolver, "v=DMARC1; p=reject")
     end
 
     test "a subdomain signature aligns only under relaxed adkim", ctx do
       signed = "ceo@bank.example" |> message() |> sign(ctx.bank, "mail.bank.example")
 
-      assert {:ham, 0.0, [:dmarc_pass]} = classify(signed, ctx.resolver, "v=DMARC1; p=reject")
+      assert {:ham, +0.0, [:dmarc_pass]} = classify(signed, ctx.resolver, "v=DMARC1; p=reject")
 
       assert {:spam, _, [:dmarc_fail, :p_reject]} =
                classify(signed, ctx.resolver, "v=DMARC1; p=reject; adkim=s")
@@ -150,7 +150,7 @@ defmodule FeatherAdapters.SpamFilters.DMARCTest do
         )
 
       raw = "ceo@bank.example" |> message() |> sign(ctx.evil, "evil.example")
-      assert {{:ham, 0.0, [:dmarc_pass]}, _} = DMARC.classify_data(raw, meta, state)
+      assert {{:ham, +0.0, [:dmarc_pass]}, _} = DMARC.classify_data(raw, meta, state)
     end
 
     test "a DNS failure for an aligned signature's key defers instead of failing", ctx do
@@ -184,7 +184,7 @@ defmodule FeatherAdapters.SpamFilters.DMARCTest do
             else: ctx.resolver.(name)
         end
 
-        assert {:ham, 0.0, [:dmarc_pass]} = classify(signed, resolver, "v=DMARC1; p=reject")
+        assert {:ham, +0.0, [:dmarc_pass]} = classify(signed, resolver, "v=DMARC1; p=reject")
       end
     end
 
@@ -200,7 +200,7 @@ defmodule FeatherAdapters.SpamFilters.DMARCTest do
       # Nor do they crowd out one that does (10 are checked at most).
       signed = "ceo@bank.example" |> message() |> sign(ctx.bank, "bank.example")
       buried = Enum.reduce(1..12, signed, fn _, raw -> sign(raw, ctx.evil, "evil.example") end)
-      assert {:ham, 0.0, [:dmarc_pass]} = classify(buried, resolver, "v=DMARC1; p=reject")
+      assert {:ham, +0.0, [:dmarc_pass]} = classify(buried, resolver, "v=DMARC1; p=reject")
     end
 
     test "a temporary SPF error for an aligned domain defers", ctx do
@@ -215,7 +215,7 @@ defmodule FeatherAdapters.SpamFilters.DMARCTest do
       assert {:spam, 10.0, _} = run.(unsigned, "x@evil.example")
 
       signed = sign(unsigned, ctx.bank, "bank.example")
-      assert {:ham, 0.0, [:dmarc_pass]} = run.(signed, "x@bank.example")
+      assert {:ham, +0.0, [:dmarc_pass]} = run.(signed, "x@bank.example")
     end
 
     test "SPF's temporary error reaches DMARC through the pipeline", ctx do

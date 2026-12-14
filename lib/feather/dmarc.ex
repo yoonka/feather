@@ -27,7 +27,7 @@ defmodule Feather.DMARC do
   @spec from_domain(binary()) ::
           {:ok, String.t()} | {:error, :no_from | :multiple_from | :bad_from}
   def from_domain(message) do
-    case from_fields(message, nil, []) do
+    case from_fields(message) do
       [] -> {:error, :no_from}
       [value] -> domain_of_field(value)
       _ -> {:error, :multiple_from}
@@ -55,66 +55,62 @@ defmodule Feather.DMARC do
   label more. A public suffix is its own; under a suffix the list does not
   know, it is the last two labels.
 
+  The list holds internationalized suffixes in Unicode (`公司.cn`), so
+  A-labels (`xn--55qx5d`) are decoded for the lookup. The result keeps the
+  spelling it was given.
+
       iex> Feather.DMARC.organizational_domain("a.b.example.co.uk")
       "example.co.uk"
+
+      iex> Feather.DMARC.organizational_domain("mail.bank.xn--55qx5d.cn")
+      "bank.xn--55qx5d.cn"
   """
   @spec organizational_domain(String.t()) :: String.t()
   def organizational_domain(domain) do
     domain = normalize(domain)
 
-    case Domainatrex.parse(domain) do
-      {:ok, %{domain: label, tld: suffix}} ->
-        label <> "." <> suffix
-
-      {:error, _} ->
-        if String.starts_with?(domain, "[") or Domainatrex.tld?(domain),
-          do: domain,
-          else: domain |> String.split(".") |> Enum.take(-2) |> Enum.join(".")
+    if String.starts_with?(domain, "[") do
+      domain
+    else
+      labels = String.split(domain, ".")
+      count = labels |> Enum.map(&decode_label/1) |> Enum.join(".") |> organizational_labels()
+      labels |> Enum.take(-count) |> Enum.join(".")
     end
   end
+
+  # How many labels, counted from the right, make up the organizational
+  # domain.
+  defp organizational_labels(domain) do
+    case Domainatrex.parse(domain) do
+      {:ok, %{tld: suffix}} -> label_count(suffix) + 1
+      {:error, _} -> if Domainatrex.tld?(domain), do: label_count(domain), else: 2
+    end
+  end
+
+  defp label_count(domain), do: length(String.split(domain, "."))
+
+  # An A-label decoded to Unicode (RFC 3492); any other label, or one that
+  # does not decode, as it is.
+  defp decode_label("xn--" <> encoded = label) do
+    case Feather.DMARC.Punycode.decode(encoded) do
+      {:ok, decoded} -> decoded
+      :error -> label
+    end
+  end
+
+  defp decode_label(label), do: label
 
   defp normalize(domain), do: domain |> String.downcase() |> String.trim_trailing(".")
 
   # ---- the From field --------------------------------------------------------
 
-  # The unfolded values of the From fields, line by line up to the first
-  # empty one. `current` is the value of the From field being read, if any.
-  defp from_fields(message, current, found) do
-    {line, rest} =
-      case :binary.split(message, "\n") do
-        [line, rest] -> {line, rest}
-        [line] -> {line, nil}
-      end
-
-    line = String.trim_trailing(line, "\r")
-
-    {current, found} =
-      cond do
-        current != nil and String.starts_with?(line, [" ", "\t"]) ->
-          {[current, " ", line], found}
-
-        value = from_value(line) ->
-          {value, flush(current, found)}
-
-        true ->
-          {nil, flush(current, found)}
-      end
-
-    if line == "" or rest == nil,
-      do: flush(current, found),
-      else: from_fields(rest, current, found)
-  end
-
-  defp flush(nil, found), do: found
-  defp flush(value, found), do: [IO.iodata_to_binary(value) | found]
-
-  # Whitespace before the colon is obsolete syntax (RFC 5322 §4.5) that
-  # DKIM verifiers and mail clients accept.
-  defp from_value(line) do
-    case Regex.run(~r/\Afrom[ \t]*:(.*)\z/is, line) do
-      [_, value] -> value
-      nil -> nil
-    end
+  # The unfolded values of the From fields, read by `Feather.DKIM.Message`
+  # so that DMARC judges the same From fields that DKIM signatures cover.
+  defp from_fields(message) do
+    message
+    |> Feather.DKIM.Message.parse()
+    |> Feather.DKIM.Message.fields("from")
+    |> Enum.map(&(&1 |> Feather.DKIM.Message.value() |> :binary.replace("\r\n", "", [:global])))
   end
 
   defp domain_of_field(value) do
@@ -139,8 +135,9 @@ defmodule Feather.DMARC do
   end
 
   # Splits a From value at its commas into {text, angle-addresses}, with
-  # comments dropped and quoted strings blanked to "q": neither can then
-  # be mistaken for an address or a separator.
+  # comments turned into a space and quoted strings into `"q"`: neither can
+  # then be mistaken for an address or a separator, and neither leaves a
+  # valid host name behind if it stood inside the domain.
   defp mailboxes("", :text, text, angles, done),
     do: {:ok, [{text, angles} | done]}
 
@@ -148,14 +145,14 @@ defmodule Feather.DMARC do
 
   defp mailboxes("\"" <> rest, state, text, angles, done) do
     case skip_quoted(rest) do
-      {:ok, rest} -> mailboxes(rest, state, text <> "q", angles, done)
+      {:ok, rest} -> mailboxes(rest, state, text <> ~s("q"), angles, done)
       :error -> {:error, :bad_from}
     end
   end
 
   defp mailboxes("(" <> rest, state, text, angles, done) do
     case skip_comment(rest, 1) do
-      {:ok, rest} -> mailboxes(rest, state, text, angles, done)
+      {:ok, rest} -> mailboxes(rest, state, text <> " ", angles, done)
       :error -> {:error, :bad_from}
     end
   end
@@ -197,17 +194,35 @@ defmodule Feather.DMARC do
     if :binary.match(text, "@") == :nomatch, do: :none, else: address_domain(text)
   end
 
+  # The domain must be a host name (labels of letters, digits, marks, `-`
+  # and `_`, in UTF-8 for an internationalized one) or an address literal.
+  # Anything else, a comment or quoted string inside it among them, makes
+  # the address malformed rather than naming some other domain.
+  @host_name ~r/\A(?:\[[^\[\]\s]+\]|[\p{L}\p{N}\p{M}_-]+(?:\.[\p{L}\p{N}\p{M}_-]+)*)\z/u
+
   defp address_domain(address) do
     with [local, domain] <- :binary.split(address, "@", [:global]),
          true <- trim(local) != "",
          domain = domain |> trim() |> normalize(),
-         true <-
-           Regex.match?(~r/\A(?:\[[^\[\]\s]+\]|[^\s.\[\];:]+(?:\.[^\s.\[\];:]+)*)\z/, domain) do
+         true <- String.valid?(domain) and Regex.match?(@host_name, domain) do
       {:ok, domain}
     else
       _ -> :error
     end
   end
 
-  defp trim(text), do: String.trim(text, " ") |> String.trim("\t") |> String.trim(" ")
+  # Spaces and tabs, in any mix, at both ends.
+  defp trim(text), do: text |> trim_leading() |> trim_trailing()
+
+  defp trim_leading(<<char, rest::binary>>) when char in [?\s, ?\t], do: trim_leading(rest)
+  defp trim_leading(text), do: text
+
+  defp trim_trailing(text) do
+    size =
+      Enum.reduce_while((byte_size(text) - 1)..0//-1, byte_size(text), fn i, size ->
+        if :binary.at(text, i) in [?\s, ?\t], do: {:cont, size - 1}, else: {:halt, size}
+      end)
+
+    binary_part(text, 0, size)
+  end
 end

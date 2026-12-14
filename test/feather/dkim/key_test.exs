@@ -147,3 +147,26 @@ defmodule Feather.DKIM.KeyTest do
     end
   end
 end
+
+defmodule Feather.DKIM.KeyCacheTest do
+  # Feather.Storage is a single named table, shared with Feather.DNSTest.
+  use ExUnit.Case, async: false
+
+  alias Feather.DKIM.Key
+
+  setup do
+    start_supervised!(Feather.Storage)
+    :ok
+  end
+
+  test "past the :deadline, a key still comes from the cache" do
+    {:rsa, private} = {:rsa, :public_key.generate_key({:rsa, 1024, 65_537})}
+    record = Key.record({:rsa, private})
+    Feather.Storage.put("dns:txt:sel._domainkey.cached.example", {:ok, [record]}, ttl: 60)
+    past = System.monotonic_time(:millisecond) - 1
+
+    assert {:ok, %Key{type: :rsa}} = Key.fetch("cached.example", "sel", deadline: past)
+    # Not cached: nothing is sent, and the key is unavailable.
+    assert Key.fetch("uncached.example", "sel", deadline: past) == {:error, :temperror}
+  end
+end
