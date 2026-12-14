@@ -62,9 +62,17 @@ defmodule FeatherAdapters.Delivery.RemoteSMTPUTF8Test do
     end
   end
 
-  defp send_via(port, from, rcpts, message) do
+  defp send_via(port, from, rcpts, message, opts \\ []) do
     options = [relay: ~c"127.0.0.1", port: port, tls: :never, auth: :never, hostname: "mta.test"]
-    Remote.send({from, rcpts, message}, options)
+    Remote.send({from, rcpts, message}, options, opts)
+  end
+
+  defp lines(acc \\ []) do
+    receive do
+      {:line, line} -> lines([String.trim_trailing(line) | acc])
+    after
+      200 -> Enum.reverse(acc)
+    end
   end
 
   defp mail_line do
@@ -102,15 +110,44 @@ defmodule FeatherAdapters.Delivery.RemoteSMTPUTF8Test do
   test "Latin-1 headers are not UTF-8 mail" do
     port = start_server(true)
     message = <<"From: a@example.com\r\nSubject: caf", 0xE9, "\r\n\r\nhi\r\n">>
-    assert :ok = send_via(port, "a@example.com", ["b@example.com"], message)
+
+    assert :ok =
+             send_via(port, "a@example.com", ["b@example.com"], message, smtputf8_headers: true)
+
     assert mail_line() == "MAIL FROM:<a@example.com>"
   end
 
-  test "UTF-8 headers ask for SMTPUTF8 when it is offered" do
-    port = start_server(true)
+  test "UTF-8 headers alone add SMTPUTF8 only with :smtputf8_headers" do
     message = "From: a@example.com\r\nSubject: Привет\r\n\r\nhi\r\n"
+
+    port = start_server(true)
     assert :ok = send_via(port, "a@example.com", ["b@example.com"], message)
+    assert mail_line() == "MAIL FROM:<a@example.com>"
+
+    port = start_server(true)
+
+    assert :ok =
+             send_via(port, "a@example.com", ["b@example.com"], message, smtputf8_headers: true)
+
     assert mail_line() == "MAIL FROM:<a@example.com> SMTPUTF8"
+  end
+
+  test "without SMTPUTF8, only the recipients with a non-ASCII address fail" do
+    port = start_server(false)
+    rcpts = ["bob@corp.test", "иван@corp.test", "carol@other.test"]
+
+    assert {:failed_recipients, [{"иван@corp.test", reason}]} =
+             send_via(port, "a@sender.test", rcpts, "Subject: hi\r\n\r\nhi\r\n")
+
+    assert Remote.permanent?(reason)
+    assert Remote.format_error(reason) =~ ~r/^553 5\.6\.7 /
+
+    sent = lines()
+    assert "MAIL FROM:<a@sender.test>" in sent
+    assert "RCPT TO:<bob@corp.test>" in sent
+    assert "RCPT TO:<carol@other.test>" in sent
+    assert "DATA" in sent
+    refute Enum.any?(sent, &String.contains?(&1, "иван"))
   end
 
   test "a server without SMTPUTF8 gets nothing: permanent 5.6.7 (RFC 6531 §3.2)" do

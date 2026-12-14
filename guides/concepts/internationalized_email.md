@@ -16,8 +16,10 @@ Feather converts each envelope address as it arrives (`MAIL FROM` and
 
 * The **domain** becomes lowercase ASCII. `Иван@Пример.РФ` reaches the
   adapters as `Иван@xn--e1afmkfd.xn--p1ai`.
-* The **local part** (before the `@`) is not changed. Only the
-  receiving domain may interpret it.
+* The **local part** (before the `@`) keeps its characters and case: only
+  the receiving domain may interpret it. The SMTP library removes the
+  quotes around a quoted one (see below). An address with control
+  characters, C1 controls or Unicode line separators is refused.
 
 As a result, adapters only ever see ASCII domains. Splitting at `@`, DNS
 lookups and domain comparisons work without knowing about IDNA.
@@ -25,8 +27,8 @@ lookups and domain comparisons work without knowing about IDNA.
 A domain that IDNA 2008 does not allow is refused right away: `553 5.1.7`
 for the sender and `553 5.1.3` for a recipient. Examples are symbols and
 emoji, like `😀.com`. IDNA 2008 also keeps `ß` distinct, so `faß.de` and
-`fass.de` are different domains. ASCII domains are only lowercased, so
-names in use today, like `ex_ample.com`, still work.
+`fass.de` are different domains. ASCII labels are only lowercased, so
+names in use today, like `ex_ample.com` or `ex_ample.рф`, still work.
 
 An address with more than one `@` is refused with the same replies. The
 SMTP library removes the quotes of a quoted local part (`"a@b"@example.com`)
@@ -47,6 +49,18 @@ domains and addresses of the backscatter guards and sender validation. Feather c
 The From domain read from a message header is converted too, before the
 DMARC lookup and alignment (RFC 8616).
 
+**Alias maps** (`Simple.AliasResolver`, `AliasResolverWithSRS` and the
+file-based resolver) are converted as well, keys and targets: the domain
+becomes lowercase ASCII and the local part stays as written. A key
+`info@Example.com` or `info@пример.рф` matches the recipient the session
+handed over.
+
+**Regular expressions can't be converted.** `SimpleAccess`'s `:allowed`,
+`RegexList`, `MatchRcptTo`, `MatchSender` and `SpamFilters.Rules` match
+against the envelope as the adapters see it: the domain is always
+lowercase ASCII. Write `@xn--e1afmkfd\.xn--p1ai$`, not `@пример\.рф$`, and
+no upper-case letters in the domain part.
+
 ## Sending
 
 A message needs SMTPUTF8 when an envelope address holds non-ASCII
@@ -63,10 +77,17 @@ handle such a message as follows:
   bounce. RFC 6531 doesn't allow passing such a message on in ASCII.
   `MXDelivery` tries the domain's other MX hosts first.
 
+When the next server doesn't offer SMTPUTF8, only the recipients that
+need it fail: with an ASCII sender, the ASCII recipients of the same
+transaction are still delivered. A non-ASCII sender fails them all.
+
 A message with UTF-8 headers, such as a raw UTF-8 `Subject:`, and an
-ASCII envelope is sent with `SMTPUTF8` when the server offers it. When
-it doesn't, the message is sent anyway: many servers accept it, and mail
-clients commonly send it.
+ASCII envelope is sent without `SMTPUTF8`, as before, whether the server
+offers it or not: many servers accept it, and mail clients commonly send
+it. Set `smtputf8_headers: true` on the delivery adapter to send the
+parameter for such mail when the server offers it, as RFC 6531 asks. A
+relay further on may then refuse to pass it to a server without
+SMTPUTF8, which is why it is off by default.
 
 A message whose only non-ASCII is in a domain needs no SMTPUTF8, because
 Feather sends that domain in ASCII. It goes to any server.

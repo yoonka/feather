@@ -335,7 +335,18 @@ defmodule Feather.SessionTest do
       assert {:error, "553 5.1.7" <> _, _} = Session.handle_MAIL("a@😀.com", new_state())
 
       {:ok, state} = Session.handle_MAIL("sender@client.test", new_state())
-      assert {:error, "553 5.1.3" <> _, _} = Session.handle_RCPT("b@-bad.рф", state)
+      assert {:error, "553 5.1.3" <> _, _} = Session.handle_RCPT("b@a.-рф", state)
+      # A Unicode line separator, or a C1 control, in the local part.
+      assert {:error, "553 5.1.3" <> _, _} = Session.handle_RCPT("a\u2028b@x.test", state)
+      assert {:error, "553 5.1.3" <> _, _} = Session.handle_RCPT("a\u0085b@x.test", state)
+    end
+
+    test "ASCII labels are only lowercased, in a Unicode domain as in an ASCII one" do
+      {:ok, state} = Session.handle_MAIL("sender@client.test", new_state())
+
+      for rcpt <- ["b@a_b.рф", "b@a_b.com"] do
+        assert {:ok, _} = Session.handle_RCPT(rcpt, state), rcpt
+      end
     end
   end
 

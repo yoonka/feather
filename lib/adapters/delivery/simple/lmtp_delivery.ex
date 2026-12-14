@@ -26,6 +26,11 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
     - `:port` — target LMTP port (default: `2424`).
     - `:ssl` — whether to use SSL/TLS for TCP connections (default: `false`).
     - `:ssl_opts` — additional options passed to `:ssl.connect/4`.
+    - `:smtputf8_headers` (optional, default: `false`) — also send the
+      `SMTPUTF8` parameter when only the headers hold UTF-8 (the envelope
+      is ASCII) and the next server offers it. RFC 6531 asks for it, but
+      a relay further on may then refuse to pass the message to a server
+      without SMTPUTF8; without it, such mail goes as plain 8-bit mail.
       Example:
         ```elixir
         [
@@ -97,7 +102,11 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
   def init_session(opts) do
     cond do
       opts[:socket_path] ->
-        %{mode: :unix, path: opts[:socket_path]}
+        %{
+          mode: :unix,
+          path: opts[:socket_path],
+          smtputf8_headers: Keyword.get(opts, :smtputf8_headers, false)
+        }
 
       true ->
         %{
@@ -105,7 +114,8 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
           host: Keyword.get(opts, :host, "127.0.0.1"),
           port: Keyword.get(opts, :port, 2424),
           ssl: Keyword.get(opts, :ssl, false),
-          ssl_opts: Keyword.get(opts, :ssl_opts, verify: :verify_none)
+          ssl_opts: Keyword.get(opts, :ssl_opts, verify: :verify_none),
+          smtputf8_headers: Keyword.get(opts, :smtputf8_headers, false)
         }
     end
   end
@@ -157,16 +167,19 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
     mailbox = Keyword.get(opts, :mailbox, "INBOX")
 
     with {:ok, socket} <- connect(state) do
-      result = transaction(socket, from, rcpts, raw, mailbox, server(state))
+      utf8_opts = [smtputf8_headers: Map.get(state, :smtputf8_headers, false)]
+      # Two spellings of one recipient (alice@Local.Test, alice@local.test.)
+      # are one address once normalized: one RCPT for it.
+      result = transaction(socket, from, Enum.uniq(rcpts), raw, mailbox, server(state), utf8_opts)
       close_socket(socket, state)
       result
     end
   end
 
-  defp transaction(socket, from, rcpts, raw, mailbox, server) do
+  defp transaction(socket, from, rcpts, raw, mailbox, server, utf8_opts) do
     with :ok <- read_lmtp_ok(socket),
          {:ok, lhlo} <- lhlo(socket),
-         {:ok, parameters} <- mail_parameters(from, rcpts, raw, lhlo, server),
+         {:ok, parameters} <- mail_parameters(from, rcpts, raw, lhlo, server, utf8_opts),
          :ok <- send_cmd(socket, "MAIL FROM:<#{from}>#{parameters}"),
          :ok <-
            Enum.reduce_while(rcpts, :ok, fn rcpt, _acc ->
@@ -184,8 +197,10 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
   end
 
   defp rewrite_recipient(address, mailbox) do
-    {local_part, domain} = Feather.Address.split(address)
-    "#{local_part}#{@recipient_delimiter}#{mailbox}@#{domain}"
+    case Feather.Address.split(address) do
+      {local_part, nil} -> "#{local_part}#{@recipient_delimiter}#{mailbox}"
+      {local_part, domain} -> "#{local_part}#{@recipient_delimiter}#{mailbox}@#{domain}"
+    end
   end
 
   # The whole LHLO reply, for the extensions it lists. It may span several
@@ -212,11 +227,15 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
     end
   end
 
-  defp mail_parameters(from, rcpts, raw, lhlo, server) do
-    offered? = Regex.match?(~r/^250[- ]SMTPUTF8\b/mi, lhlo)
+  # All or nothing: an LMTP transaction delivers to the local mailboxes in
+  # one go. "250-SMTPUTF8=1" doesn't count, as for SMTP.
+  defp mail_parameters(from, rcpts, raw, lhlo, server, opts) do
+    offered? = Regex.match?(~r/^250[- ]SMTPUTF8\r?$/mi, lhlo)
 
-    with :unsupported <- Feather.Address.mail_parameters(from, rcpts, raw, offered?),
-      do: {:error, {:smtputf8_unsupported, server}}
+    case Feather.Address.mail_parameters(from, rcpts, raw, offered?, opts) do
+      {:ok, parameters, _rcpts, []} -> {:ok, parameters}
+      _ -> {:error, {:smtputf8_unsupported, server}}
+    end
   end
 
   defp connect(%{mode: :unix, path: path}) do

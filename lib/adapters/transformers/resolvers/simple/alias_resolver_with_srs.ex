@@ -42,7 +42,8 @@ defmodule FeatherAdapters.Transformers.Simple.AliasResolverWithSRS do
   @max_depth 10
 
   def transform(%{to: recipients, from: original_from} = meta, opts) do
-    alias_map = Keyword.get(opts, :aliases, %{})
+    # Keys and targets in the envelope's form: lowercase A-label domains.
+    alias_map = opts |> Keyword.get(:aliases, %{}) |> Feather.Address.configured_aliases()
     srs_domain = opts[:srs_domain] && Feather.Address.to_ascii!(opts[:srs_domain])
     srs_secret = Keyword.get(opts, :srs_secret)
     local_domains = Keyword.get(opts, :local_domains, [])

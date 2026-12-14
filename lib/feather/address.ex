@@ -91,7 +91,9 @@ defmodule Feather.Address do
       not String.valid?(address) ->
         {:error, :invalid_utf8}
 
-      Regex.match?(~r/[\x00-\x1F\x7F<>]|@.*@/s, address) ->
+      # Control characters, C1 controls and Unicode line separators too:
+      # they can't split an SMTP line, but they reach logs and Received:.
+      Regex.match?(~r/[\x00-\x1F\x7F<>\x{80}-\x{9F}\x{2028}\x{2029}]|@.*@/su, address) ->
         {:error, :invalid_address}
 
       true ->
@@ -138,12 +140,30 @@ defmodule Feather.Address do
       not String.valid?(domain) ->
         {:error, :invalid_domain}
 
+      # Label by label: ASCII labels are only lowercased, as in an ASCII
+      # domain, so `a_b.рф` is accepted as `a_b.com` is.
       true ->
         domain
         |> String.downcase()
         |> :unicode.characters_to_nfc_binary()
-        |> idna_encode()
+        |> String.split(".")
+        |> Enum.reduce_while({:ok, []}, fn label, {:ok, acc} ->
+          case encode_label(label) do
+            {:ok, ascii} -> {:cont, {:ok, [ascii | acc]}}
+            error -> {:halt, error}
+          end
+        end)
+        |> case do
+          {:ok, labels} -> {:ok, labels |> Enum.reverse() |> Enum.join(".")}
+          error -> error
+        end
     end
+  end
+
+  defp encode_label(""), do: {:error, :invalid_domain}
+
+  defp encode_label(label) do
+    if ascii?(label), do: {:ok, label}, else: idna_encode(label)
   end
 
   @doc """
@@ -176,6 +196,36 @@ defmodule Feather.Address do
       {:ok, canonical} -> String.downcase(canonical)
       {:error, _} -> String.downcase(address)
     end
+  end
+
+  @doc """
+  An address from configuration in the form the envelope uses: the
+  domain lowercase and in A-labels, the local part as written. An alias
+  map key or target written `info@Example.com` or `anna@Пример.рф` then
+  matches, or reaches, the recipient the session normalized. A value
+  without a domain, or one that isn't valid, is returned as it is.
+
+      iex> Feather.Address.configured("Anna@Пример.рф")
+      "Anna@xn--e1afmkfd.xn--p1ai"
+  """
+  @spec configured(String.t()) :: String.t()
+  def configured(address) when is_binary(address) do
+    case normalize(address) do
+      {:ok, canonical} -> canonical
+      {:error, _} -> address
+    end
+  end
+
+  @doc """
+  An alias map (`%{address => target | [target]}`) with every address in
+  it put through `configured/1`.
+  """
+  @spec configured_aliases(map()) :: map()
+  def configured_aliases(aliases) when is_map(aliases) do
+    Map.new(aliases, fn
+      {key, targets} when is_list(targets) -> {configured(key), Enum.map(targets, &configured/1)}
+      {key, target} -> {configured(key), configured(target)}
+    end)
   end
 
   @doc """
@@ -222,29 +272,54 @@ defmodule Feather.Address do
 
   @doc """
   What to add to the `MAIL FROM` command for a message (RFC 6531 §3.4),
-  given whether the next server offers SMTPUTF8.
+  given whether the next server offers SMTPUTF8, and which recipients
+  can go in that transaction.
 
-  A non-ASCII envelope address needs it: `:unsupported` when the server
-  does not offer it. UTF-8 in the header section asks for it, but goes
-  without when the server does not offer it. Strictly that is not
-  allowed either (§3.2), but such mail is common, and delivered.
+  Returns `{:ok, parameters, recipients, unsupported}`: `recipients` are
+  sent with `parameters`, and `unsupported` can't go to this server at
+  all. `:unsupported` when nothing can go.
+
+    * The server offers SMTPUTF8: the parameter when the envelope needs
+      it, and every recipient goes.
+    * It doesn't: a non-ASCII sender means nothing can go. Otherwise the
+      ASCII recipients go without the parameter, and only those with a
+      non-ASCII address are `unsupported`, so one such recipient doesn't
+      fail the rest.
+
+  UTF-8 in the header section alone adds the parameter only with
+  `smtputf8_headers: true` (default `false`). RFC 6531 asks for it, but
+  a relay further on (Postfix, for one) may then refuse to pass such mail
+  to a server without SMTPUTF8, where without the parameter it would be
+  delivered as plain 8-bit mail. Latin-1 headers never add it: they are
+  not UTF-8 mail.
   """
-  @spec mail_parameters(String.t(), [String.t()], binary(), boolean()) ::
-          {:ok, String.t()} | :unsupported
-  def mail_parameters(from, rcpts, message, offered?) do
-    [header_section | _] = :binary.split(message, ["\r\n\r\n", "\n\n"])
-
+  @spec mail_parameters(String.t(), [String.t()], binary(), boolean(), keyword()) ::
+          {:ok, String.t(), [String.t()], [String.t()]} | :unsupported
+  def mail_parameters(from, rcpts, message, offered?, opts \\ []) do
     cond do
-      needs_smtputf8?([from | rcpts]) ->
-        if offered?, do: {:ok, " SMTPUTF8"}, else: :unsupported
+      offered? and needs_smtputf8?([from | rcpts]) ->
+        {:ok, " SMTPUTF8", rcpts, []}
 
-      # Not for other 8-bit headers (Latin-1): they are not UTF-8 mail.
-      offered? and needs_smtputf8?(header_section) and String.valid?(header_section) ->
-        {:ok, " SMTPUTF8"}
+      offered? and Keyword.get(opts, :smtputf8_headers, false) and utf8_headers?(message) ->
+        {:ok, " SMTPUTF8", rcpts, []}
+
+      offered? ->
+        {:ok, "", rcpts, []}
+
+      needs_smtputf8?(from) ->
+        :unsupported
 
       true ->
-        {:ok, ""}
+        case Enum.split_with(rcpts, &(not needs_smtputf8?(&1))) do
+          {[], _} -> :unsupported
+          {ascii, other} -> {:ok, "", ascii, other}
+        end
     end
+  end
+
+  defp utf8_headers?(message) do
+    [header_section | _] = :binary.split(message, ["\r\n\r\n", "\n\n"])
+    needs_smtputf8?(header_section) and String.valid?(header_section)
   end
 
   # A byte-wise scan (no `u` flag), so it also works on non-UTF-8 input.

@@ -30,6 +30,11 @@ defmodule FeatherAdapters.Delivery.SMTPForward do
     - `:unreachable_ttl` (optional, default: `300`) — seconds to skip the
       server after it could not be reached (see
       `Feather.Utils.UnreachableHosts`).
+    - `:smtputf8_headers` (optional, default: `false`) — also send the
+      `SMTPUTF8` parameter when only the headers hold UTF-8 (the envelope
+      is ASCII) and the next server offers it. RFC 6531 asks for it, but
+      a relay further on may then refuse to pass the message to a server
+      without SMTPUTF8; without it, such mail goes as plain 8-bit mail.
 
   ## Example
 
@@ -104,7 +109,10 @@ defmodule FeatherAdapters.Delivery.SMTPForward do
       tls_options: opts[:tls_options]
     ]
 
-    case Remote.send({from, rcpts, raw}, options, unreachable_ttl: opts[:unreachable_ttl] || 300) do
+    case Remote.send({from, rcpts, raw}, options,
+           unreachable_ttl: opts[:unreachable_ttl] || 300,
+           smtputf8_headers: Keyword.get(opts, :smtputf8_headers, false)
+         ) do
       :ok ->
         {:ok, meta, state}
 

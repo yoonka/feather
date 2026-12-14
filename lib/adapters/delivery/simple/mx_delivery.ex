@@ -55,6 +55,11 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
     - `:port` (optional, default: `25`) — the port to connect to.
     - `:unreachable_ttl` (optional, default: `300`) — seconds to skip a
       host after it could not be reached.
+    - `:smtputf8_headers` (optional, default: `false`) — also send the
+      `SMTPUTF8` parameter when only the headers hold UTF-8 (the envelope
+      is ASCII) and the next server offers it. RFC 6531 asks for it, but
+      a relay further on may then refuse to pass the message to a server
+      without SMTPUTF8; without it, such mail goes as plain 8-bit mail.
 
   ## Example
 
@@ -107,6 +112,7 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
       tls_options: Keyword.get(opts, :tls_options, []),
       port: Keyword.get(opts, :port, 25),
       unreachable_ttl: Keyword.get(opts, :unreachable_ttl, 300),
+      smtputf8_headers: Keyword.get(opts, :smtputf8_headers, false),
       # A test hook; see resolve/2.
       dns: Keyword.get(opts, :dns, &dns_lookup/2),
       local_domains: Keyword.get(opts, :local_domains, [])
@@ -223,7 +229,8 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
   defp try_addresses([address | rest], host, email, state) do
     case Remote.send(email, smtp_options(address, host, state),
            unreachable_ttl: state.unreachable_ttl,
-           name: host
+           name: host,
+           smtputf8_headers: Map.get(state, :smtputf8_headers, false)
          ) do
       {:error, reason} = error ->
         if rest != [] and unreachable?(reason),

@@ -197,7 +197,7 @@ defmodule FeatherAdapters.Delivery.Remote do
       case open(options) do
         {:ok, client} ->
           try do
-            transaction(client, email)
+            transaction(client, email, opts)
           after
             :gen_smtp_client.close(client)
           end
@@ -225,16 +225,31 @@ defmodule FeatherAdapters.Delivery.Remote do
   # gen_smtp_client's opaque #smtp_client_socket{} record.
   defp transaction(
          {:smtp_client_socket, socket, host, extensions, _options},
-         {from, rcpts, message}
+         {from, rcpts, message},
+         opts
        ) do
     fail = fn failure -> {:send, failure(host, failure)} end
+    unsupported = {:smtputf8_unsupported, to_string(host)}
+    offered? = offers?(extensions, "SMTPUTF8")
+    # Two spellings of one recipient are one address once normalized.
+    rcpts = Enum.uniq(rcpts)
 
-    case mail_parameters(from, rcpts, message, extensions) do
-      {:ok, parameters} ->
+    case Feather.Address.mail_parameters(from, rcpts, message, offered?, opts) do
+      {:ok, parameters, rcpts, []} ->
         transaction(socket, fail, parameters, {from, rcpts, message})
 
+      # The recipients this server can't take fail on their own; the rest go.
+      {:ok, parameters, rcpts, refused} ->
+        refused = Enum.map(refused, &{&1, unsupported})
+
+        case transaction(socket, fail, parameters, {from, rcpts, message}) do
+          :ok -> {:failed_recipients, refused}
+          {:failed_recipients, failures} -> {:failed_recipients, failures ++ refused}
+          {:error, reason} -> {:failed_recipients, Enum.map(rcpts, &{&1, reason}) ++ refused}
+        end
+
       :unsupported ->
-        {:error, {:smtputf8_unsupported, to_string(host)}}
+        {:error, unsupported}
     end
   end
 
@@ -272,12 +287,6 @@ defmodule FeatherAdapters.Delivery.Remote do
       {:network_failure, _reason} = error -> {:error, fail.(error)}
       {:unexpected_response, _line} = error -> {:error, fail.(error)}
     end
-  end
-
-  # RFC 6531 §3.4: the SMTPUTF8 parameter for a transaction that needs it,
-  # and only when the server offers the extension.
-  defp mail_parameters(from, rcpts, message, extensions) do
-    Feather.Address.mail_parameters(from, rcpts, message, offers?(extensions, "SMTPUTF8"))
   end
 
   # gen_smtp yields [] for an extension it cannot parse ("AUTH=LOGIN").

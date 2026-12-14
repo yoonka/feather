@@ -63,7 +63,8 @@ defmodule FeatherAdapters.Transformers.Simple.AliasResolver do
 
 
   def transform(%{to: recipients} = meta, opts) do
-    alias_map = Keyword.get(opts, :aliases, %{})
+    # Keys and targets in the envelope's form: lowercase A-label domains.
+    alias_map = opts |> Keyword.get(:aliases, %{}) |> Feather.Address.configured_aliases()
     new_rcpts =
       recipients
       |> Enum.flat_map(fn rcpt ->
