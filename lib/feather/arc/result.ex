@@ -14,17 +14,20 @@ defmodule Feather.ARC.Result do
       (§5.2 step 5): how far back the message is unchanged. Only the ten
       sets below the newest are examined; when they all validate and
       there are more, it is the lowest of them
+    * `:temperror` — the result may be better on another try: a DNS
+      failure while fetching a key decided `:result` or `:oldest_pass`
     * `:sets` — the `Feather.ARC.Set`s, oldest first, when the chain's
       structure could be read
   """
 
-  defstruct [:result, :reason, :instance, :oldest_pass, sets: []]
+  defstruct [:result, :reason, :instance, :oldest_pass, temperror: false, sets: []]
 
   @type t :: %__MODULE__{
           result: :none | :pass | :fail,
           reason: term(),
           instance: pos_integer() | nil,
           oldest_pass: non_neg_integer() | nil,
+          temperror: boolean(),
           sets: [Feather.ARC.Set.t()]
         }
 end

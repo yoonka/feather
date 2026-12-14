@@ -28,9 +28,13 @@ mta_pipeline = [
   {FeatherAdapters.AuthResults.DKIM, on_fail: :pass_through},
   # RFC 8617 ARC: validates the chain that forwarders and lists added,
   # records arc=pass/fail/none and keeps the chain on meta[:arc]. Never
-  # rejects. Before DMARC, so a trusted-sealer override can read it.
+  # rejects. Before DMARC, which reads it for :trusted_arc_sealers.
   {FeatherAdapters.AuthResults.ARC, []},
-  {FeatherAdapters.AuthResults.DMARC, on_fail: :pass_through},
+  # :trusted_arc_sealers waives a DMARC failure when a valid ARC chain
+  # shows one of these sealers recorded dmarc=pass for the same From
+  # domain (forwarding, mailing lists). List only sealers you know.
+  {FeatherAdapters.AuthResults.DMARC,
+   on_fail: :pass_through, trusted_arc_sealers: ["lists.example.org"]},
 
   {FeatherAdapters.Routing.ByDomain,
    routes: %{

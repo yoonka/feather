@@ -27,7 +27,7 @@ defmodule Feather.Secret do
     :service_pat,
     # EncryptedProvisionedPassword keystore secret
     :secret_key,
-    # DKIMSigner private key passphrase
+    # DKIMSigner and ARCSealer private key passphrase
     :encrypted
   ]
 

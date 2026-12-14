@@ -36,7 +36,9 @@ defmodule Feather.Test.ARCSealer do
     earlier =
       for j <- 1..(n - 1)//1,
           name <- ~w(arc-authentication-results arc-message-signature arc-seal) do
-        message |> Message.fields(name) |> Enum.find(&(&1 =~ ~r/\A[^:]+:\s*i=#{j};/))
+        message
+        |> Message.fields(name)
+        |> Enum.find(&(&1 =~ ~r/(?:\A[^:]+:|;)\s*i=#{j}\s*(?:;|\z)/))
       end
 
     as_data =
