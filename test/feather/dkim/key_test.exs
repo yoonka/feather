@@ -90,6 +90,8 @@ defmodule Feather.DKIM.KeyTest do
     test "errors" do
       assert Key.parse_record("v=DKIM1; p=") == {:error, :key_revoked}
       assert Key.parse_record("v=DKIM2; p=" <> @rsa_p) == {:error, :key_syntax}
+      # An empty tag (";;") is not a tag-spec (RFC 6376 §3.2).
+      assert Key.parse_record("v=DKIM1;; p=" <> @rsa_p) == {:error, :key_syntax}
       assert Key.parse_record("v=DKIM1; k=rsa") == {:error, :key_syntax}
       assert Key.parse_record("v=DKIM1; p=!!!") == {:error, :key_syntax}
       assert Key.parse_record("k=dsa; p=" <> @rsa_p) == {:error, :unsupported_key_type}
