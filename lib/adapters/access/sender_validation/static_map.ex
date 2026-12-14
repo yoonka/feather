@@ -63,7 +63,7 @@ defmodule FeatherAdapters.Access.SenderValidation.StaticMap do
 
       addresses when is_list(addresses) ->
         downcased_sender = String.downcase(sender)
-        Enum.any?(addresses, &(String.downcase(&1) == downcased_sender))
+        Enum.any?(addresses, &(Feather.Address.comparable(&1) == downcased_sender))
     end
   end
 end

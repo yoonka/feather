@@ -54,8 +54,7 @@ defmodule FeatherAdapters.Access.BackscatterGuard.Maildir do
   end
 
   defp domain_member?(domain, domains) do
-    downcased = String.downcase(domain)
-    Enum.any?(domains, &(String.downcase(&1) == downcased))
+    Enum.any?(domains, &Feather.Address.same_domain?(&1, domain))
   end
 
   defp parse_address(address) do

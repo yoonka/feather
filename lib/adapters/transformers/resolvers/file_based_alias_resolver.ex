@@ -143,7 +143,9 @@ defmodule FeatherAdapters.Transformers.FileBasedAliasResolver do
               |> Enum.reject(&(&1 == ""))
 
             if alias_name != "" and targets != [] do
-              {:ok, normalize_alias(alias_name), targets}
+              # In the envelope's form: lowercase A-label domains.
+              {:ok, alias_name |> normalize_alias() |> Feather.Address.configured(),
+               Enum.map(targets, &Feather.Address.configured/1)}
             else
               {:error, "empty alias or targets"}
             end

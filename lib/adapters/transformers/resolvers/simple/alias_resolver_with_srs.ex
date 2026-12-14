@@ -42,8 +42,9 @@ defmodule FeatherAdapters.Transformers.Simple.AliasResolverWithSRS do
   @max_depth 10
 
   def transform(%{to: recipients, from: original_from} = meta, opts) do
-    alias_map = Keyword.get(opts, :aliases, %{})
-    srs_domain = Keyword.get(opts, :srs_domain)
+    # Keys and targets in the envelope's form: lowercase A-label domains.
+    alias_map = opts |> Keyword.get(:aliases, %{}) |> Feather.Address.configured_aliases()
+    srs_domain = opts[:srs_domain] && Feather.Address.to_ascii!(opts[:srs_domain])
     srs_secret = Keyword.get(opts, :srs_secret)
     local_domains = Keyword.get(opts, :local_domains, [])
     max_depth = Keyword.get(opts, :max_depth, @max_depth)
@@ -149,10 +150,11 @@ defmodule FeatherAdapters.Transformers.Simple.AliasResolverWithSRS do
 
   # Check if domain is local (under our control)
   defp local_domain?(address, local_domains) do
-    case String.split(address, "@") do
-      [_, domain] ->
+    case Feather.Address.split(address) do
+      {_, domain} when is_binary(domain) ->
         # Check exact match or subdomain
         Enum.any?(local_domains, fn local ->
+          local = Feather.Address.to_ascii!(local)
           domain == local or String.ends_with?(domain, ".#{local}")
         end)
 

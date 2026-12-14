@@ -34,7 +34,7 @@ defmodule FeatherAdapters.Transformers.SRSBounceHandler do
   @default_max_age 21  # days
 
   def transform(%{to: recipients} = meta, opts) do
-    srs_domain = Keyword.fetch!(opts, :srs_domain)
+    srs_domain = opts |> Keyword.fetch!(:srs_domain) |> Feather.Address.to_ascii!()
     srs_secret = Keyword.fetch!(opts, :srs_secret)
     max_age = Keyword.get(opts, :max_age_days, @default_max_age)
 

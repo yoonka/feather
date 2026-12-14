@@ -31,6 +31,17 @@ defmodule FeatherAdapters.Delivery.Remote do
   each on its own; each `reason` is one of the shapes `format_error/1`
   formats. A host that cannot be reached is remembered for a while and
   skipped (see `Feather.Utils.UnreachableHosts`).
+
+  ## Internationalized mail (SMTPUTF8)
+
+  A message with a non-ASCII envelope address needs SMTPUTF8 (RFC 6531).
+  It is sent with `MAIL FROM:<...> SMTPUTF8` to a server that offers the
+  extension, and refused with a permanent `553 5.6.7` by `send/3` when
+  the server does not: RFC 6531 §3.2 has no way to pass it on in ASCII.
+  UTF-8 headers add the parameter when the server offers it, and go
+  without it otherwise. Feather keeps envelope domains in ASCII (see
+  `Feather.Address` and the "Internationalized Email" guide), so a Unicode
+  domain alone does not need SMTPUTF8.
   """
 
   alias Feather.Utils.UnreachableHosts
@@ -80,11 +91,16 @@ defmodule FeatherAdapters.Delivery.Remote do
 
   def format_error({_type, {:network_failure, host, reason}}), do: unavailable(host, reason)
   def format_error({:host_unreachable, host}), do: unreachable(host)
+
+  def format_error({:smtputf8_unsupported, host}),
+    do: "553 5.6.7 Remote server #{host} does not support SMTPUTF8, needed for this message"
+
   def format_error(reason), do: "451 4.4.1 Could not deliver to remote: #{inspect(reason)}"
 
   @doc "Whether an error returned by `send/3` is a permanent rejection."
   @spec permanent?(term()) :: boolean()
   def permanent?({_type, {:permanent_failure, _host, _message}}), do: true
+  def permanent?({:smtputf8_unsupported, _host}), do: true
   def permanent?(_reason), do: false
 
   @doc """
@@ -167,7 +183,9 @@ defmodule FeatherAdapters.Delivery.Remote do
             ],
        do: {type, {kind, name, detail}}
 
-  defp rename_reason({:host_unreachable, _host}, name), do: {:host_unreachable, name}
+  defp rename_reason({kind, _host}, name) when kind in [:host_unreachable, :smtputf8_unsupported],
+    do: {kind, name}
+
   defp rename_reason(reason, _name), do: reason
 
   defp do_send(email, options, opts, host) do
@@ -179,7 +197,7 @@ defmodule FeatherAdapters.Delivery.Remote do
       case open(options) do
         {:ok, client} ->
           try do
-            transaction(client, email)
+            transaction(client, email, opts)
           after
             :gen_smtp_client.close(client)
           end
@@ -206,13 +224,38 @@ defmodule FeatherAdapters.Delivery.Remote do
   # to the accepted ones and fails only the refused. The session is
   # gen_smtp_client's opaque #smtp_client_socket{} record.
   defp transaction(
-         {:smtp_client_socket, socket, host, _extensions, _options},
-         {from, rcpts, message}
+         {:smtp_client_socket, socket, host, extensions, _options},
+         {from, rcpts, message},
+         opts
        ) do
     fail = fn failure -> {:send, failure(host, failure)} end
+    unsupported = {:smtputf8_unsupported, to_string(host)}
+    offered? = offers?(extensions, "SMTPUTF8")
+    # Two spellings of one recipient are one address once normalized.
+    rcpts = Enum.uniq(rcpts)
 
+    case Feather.Address.mail_parameters(from, rcpts, message, offered?, opts) do
+      {:ok, parameters, rcpts, []} ->
+        transaction(socket, fail, parameters, {from, rcpts, message})
+
+      # The recipients this server can't take fail on their own; the rest go.
+      {:ok, parameters, rcpts, refused} ->
+        refused = Enum.map(refused, &{&1, unsupported})
+
+        case transaction(socket, fail, parameters, {from, rcpts, message}) do
+          :ok -> {:failed_recipients, refused}
+          {:failed_recipients, failures} -> {:failed_recipients, failures ++ refused}
+          {:error, reason} -> {:failed_recipients, Enum.map(rcpts, &{&1, reason}) ++ refused}
+        end
+
+      :unsupported ->
+        {:error, unsupported}
+    end
+  end
+
+  defp transaction(socket, fail, parameters, {from, rcpts, message}) do
     try do
-      with {:ok, _} <- command(socket, ["MAIL FROM:<", from, ">"]) do
+      with {:ok, _} <- command(socket, ["MAIL FROM:<", from, ">", parameters]) do
         {accepted, refused} =
           rcpts
           |> Enum.map(&{&1, command(socket, ["RCPT TO:<", &1, ">"])})
@@ -244,6 +287,14 @@ defmodule FeatherAdapters.Delivery.Remote do
       {:network_failure, _reason} = error -> {:error, fail.(error)}
       {:unexpected_response, _line} = error -> {:error, fail.(error)}
     end
+  end
+
+  # gen_smtp yields [] for an extension it cannot parse ("AUTH=LOGIN").
+  defp offers?(extensions, keyword) do
+    Enum.any?(extensions, fn
+      {name, _value} -> String.upcase(to_string(name)) == keyword
+      _ -> false
+    end)
   end
 
   defp data(socket, message) do

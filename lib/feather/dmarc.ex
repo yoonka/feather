@@ -6,8 +6,8 @@ defmodule Feather.DMARC do
   """
 
   @doc """
-  The domain of a message's `From:` field, lowercased, without a trailing
-  dot.
+  The domain of a message's `From:` field in lowercase ASCII, without a
+  trailing dot.
 
     * `{:error, :no_from}`: there is no From field.
     * `{:error, :multiple_from}`: there are several, or one with addresses
@@ -100,7 +100,10 @@ defmodule Feather.DMARC do
 
   defp decode_label(label), do: label
 
-  defp normalize(domain), do: domain |> String.downcase() |> String.trim_trailing(".")
+  # In ASCII: domains in headers may be in Unicode (RFC 6532, RFC 8616 §5).
+  # A-labels are decoded again only for the public suffix lookup.
+  defp normalize(domain),
+    do: domain |> Feather.Address.to_ascii!() |> String.trim_trailing(".")
 
   # ---- the From field --------------------------------------------------------
 
@@ -236,7 +239,8 @@ defmodule Feather.DMARC do
   defp address_domain(address) do
     with [local, domain] <- :binary.split(address, "@", [:global]),
          true <- trim(local) != "",
-         domain = domain |> trim() |> normalize(),
+         {:ok, domain} <- domain |> trim() |> Feather.Address.to_ascii(),
+         domain = String.trim_trailing(domain, "."),
          true <- String.valid?(domain) and Regex.match?(@host_name, domain) do
       {:ok, domain}
     else

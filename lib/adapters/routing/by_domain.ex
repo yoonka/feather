@@ -63,7 +63,15 @@ defmodule FeatherAdapters.Routing.ByDomain do
 
   @impl true
   def init_session(opts) do
-    %{routes: Keyword.fetch!(opts, :routes)}
+    # Route keys in lowercase ASCII, as Feather.Session hands over envelope
+    # domains (Feather.Address); :default and other non-string keys as they are.
+    routes =
+      Map.new(Keyword.fetch!(opts, :routes), fn
+        {domain, route} when is_binary(domain) -> {Feather.Address.to_ascii!(domain), route}
+        other -> other
+      end)
+
+    %{routes: routes}
   end
 
   @impl true

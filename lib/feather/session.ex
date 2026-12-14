@@ -43,7 +43,8 @@ defmodule Feather.Session do
     opts = state.opts || %{}
     tls_mode = opts[:tls]
     tls_active? = Map.get(state, :tls_active, false)
-    max_size = opts[:max_size] || 10_485_760  # 10MB default
+    # 10MB default
+    max_size = opts[:max_size] || 10_485_760
 
     # Base extensions available in all modes
     smtp_extensions = [
@@ -160,9 +161,15 @@ defmodule Feather.Session do
       # this covers the whole transaction.
       {:error, "530 5.7.0 Must issue a STARTTLS command first", state}
     else
-      case step(:mail, from, state) do
-        {:ok, new_state} -> {:ok, %{new_state | mail_from?: true}}
-        {:error, _reply, _state} = err -> err
+      case Feather.Address.normalize(from) do
+        {:ok, from} ->
+          case step(:mail, from, state) do
+            {:ok, new_state} -> {:ok, %{new_state | mail_from?: true}}
+            {:error, _reply, _state} = err -> err
+          end
+
+        {:error, _} ->
+          {:error, "553 5.1.7 Invalid sender address", state}
       end
     end
   end
@@ -185,7 +192,10 @@ defmodule Feather.Session do
     # whether MAIL was issued, so a RCPT-before-MAIL is wrongly accepted. We
     # enforce the sequencing here.
     if state.mail_from? do
-      step(:rcpt, to, state)
+      case Feather.Address.normalize(to) do
+        {:ok, to} -> step(:rcpt, to, state)
+        {:error, _} -> {:error, "553 5.1.3 Invalid recipient address", state}
+      end
     else
       {:error, "503 5.5.1 Error: need MAIL command", state}
     end
@@ -198,13 +208,18 @@ defmodule Feather.Session do
 
   @impl true
   def handle_DATA(from, to, data, %{meta: meta} = state) do
+    # gen_smtp hands back the envelope as the client sent it; MAIL and RCPT
+    # already refused any address that does not normalize.
+    from = canonical(from)
+    to = Enum.map(to, &canonical/1)
+
     case validate_data(data, state) do
       {:ok, sanitized} ->
         # RFC 5321 §4.4: every hop MUST prepend its own Received: field. It
         # is stamped before the filters run so they see this hop too, and its
         # exact text is kept in meta so HeaderSanitizer can tell it apart from
         # Received: fields a client supplied.
-        received = received_header(to, state)
+        received = received_header(from, to, state)
         sanitized = received <> sanitized
 
         meta = Map.merge(meta, %{from: from, to: to, received_header: received})
@@ -283,7 +298,17 @@ defmodule Feather.Session do
     end
   end
 
-  defp received_header(to, state) do
+  # Envelope addresses reach adapters in canonical form: the local part as
+  # sent, the domain in lowercase ASCII (IDNA 2008 A-labels). See
+  # Feather.Address.
+  defp canonical(address) do
+    case Feather.Address.normalize(address) do
+      {:ok, canonical} -> canonical
+      {:error, _} -> address
+    end
+  end
+
+  defp received_header(from, to, state) do
     Feather.Utils.TraceHeader.build(%{
       helo: state.meta[:helo],
       ip: state.meta[:ip],
@@ -292,7 +317,8 @@ defmodule Feather.Session do
         Feather.Utils.TraceHeader.protocol(
           Map.get(state, :esmtp?, false),
           Map.get(state, :tls_active, false),
-          Map.get(state, :authenticated?, false)
+          Map.get(state, :authenticated?, false),
+          Feather.Address.needs_smtputf8?([from | to])
         ),
       id: Feather.Utils.TraceHeader.new_id(),
       to: to
@@ -428,8 +454,6 @@ defmodule Feather.Session do
   @impl true
   def code_change(_old, state, _extra), do: {:ok, state}
 
-
-
   # Build the AUTH mechanism list from the configured pipeline. PLAIN/LOGIN
   # are advertised when any adapter implements `auth/3`.
   defp merge_extensions(ours, builtin) do
@@ -492,7 +516,6 @@ defmodule Feather.Session do
         {:ok, %{state | pipeline: Enum.reverse(new_pipeline), meta: new_meta}}
     end
   end
-
 
   # Validates the header section of an RFC 5322 message.
   #
@@ -575,10 +598,20 @@ defmodule Feather.Session do
 
   # RFC 5322 §3.6: these headers MUST NOT appear more than once.
   @singleton_headers MapSet.new([
-    "from", "sender", "reply-to", "to", "cc", "subject",
-    "date", "message-id", "in-reply-to", "references",
-    "mime-version", "content-type", "content-transfer-encoding"
-  ])
+                       "from",
+                       "sender",
+                       "reply-to",
+                       "to",
+                       "cc",
+                       "subject",
+                       "date",
+                       "message-id",
+                       "in-reply-to",
+                       "references",
+                       "mime-version",
+                       "content-type",
+                       "content-transfer-encoding"
+                     ])
 
   defp validate_no_duplicate_singletons(lines) do
     lines
@@ -634,9 +667,8 @@ defmodule Feather.Session do
   defp valid_field_name?(name) do
     name
     |> :binary.bin_to_list()
-    |> Enum.all?(fn c -> c >= 33 and c <= 126 and c != ?:  end)
+    |> Enum.all?(fn c -> c >= 33 and c <= 126 and c != ?: end)
   end
 
   defp format_reason({mod, reason}), do: FeatherAdapters.Adapter.reply(mod, reason)
-
 end

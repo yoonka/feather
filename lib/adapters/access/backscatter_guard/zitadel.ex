@@ -79,7 +79,7 @@ defmodule FeatherAdapters.Access.BackscatterGuard.Zitadel do
   end
 
   defp normalize_domains(nil), do: nil
-  defp normalize_domains(domains), do: MapSet.new(domains, &String.downcase/1)
+  defp normalize_domains(domains), do: MapSet.new(domains, &Feather.Address.to_ascii!/1)
 
   defp in_scope?(_addr_domain, nil), do: true
   defp in_scope?(addr_domain, domains), do: MapSet.member?(domains, String.downcase(addr_domain))

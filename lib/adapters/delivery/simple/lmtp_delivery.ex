@@ -26,6 +26,11 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
     - `:port` — target LMTP port (default: `2424`).
     - `:ssl` — whether to use SSL/TLS for TCP connections (default: `false`).
     - `:ssl_opts` — additional options passed to `:ssl.connect/4`.
+    - `:smtputf8_headers` (optional, default: `false`) — also send the
+      `SMTPUTF8` parameter when only the headers hold UTF-8 (the envelope
+      is ASCII) and the next server offers it. RFC 6531 asks for it, but
+      a relay further on may then refuse to pass the message to a server
+      without SMTPUTF8; without it, such mail goes as plain 8-bit mail.
       Example:
         ```elixir
         [
@@ -96,16 +101,22 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
   @impl true
   def init_session(opts) do
     cond do
-      opts[:socket_path] -> %{mode: :unix, path: opts[:socket_path]}
-      true -> %{
-        mode: :tcp,
-        host: Keyword.get(opts, :host, "127.0.0.1"),
-        port: Keyword.get(opts, :port, 2424),
-        ssl: Keyword.get(opts, :ssl, false),
-        ssl_opts: Keyword.get(opts, :ssl_opts, [
-          verify: :verify_none
-        ])
-      }
+      opts[:socket_path] ->
+        %{
+          mode: :unix,
+          path: opts[:socket_path],
+          smtputf8_headers: Keyword.get(opts, :smtputf8_headers, false)
+        }
+
+      true ->
+        %{
+          mode: :tcp,
+          host: Keyword.get(opts, :host, "127.0.0.1"),
+          port: Keyword.get(opts, :port, 2424),
+          ssl: Keyword.get(opts, :ssl, false),
+          ssl_opts: Keyword.get(opts, :ssl_opts, verify: :verify_none),
+          smtputf8_headers: Keyword.get(opts, :smtputf8_headers, false)
+        }
     end
   end
 
@@ -138,6 +149,9 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
   def terminate(_reason, _meta, _state), do: :ok
 
   @impl true
+  def format_reason({:lmtp_failed, _server, {:smtputf8_unsupported, _} = reason}),
+    do: Remote.format_error(reason)
+
   def format_reason({:lmtp_failed, server, reply}) when is_binary(reply),
     do: Remote.from_reply(server, reply)
 
@@ -153,22 +167,27 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
     mailbox = Keyword.get(opts, :mailbox, "INBOX")
 
     with {:ok, socket} <- connect(state) do
-      result = transaction(socket, from, rcpts, raw, mailbox)
+      utf8_opts = [smtputf8_headers: Map.get(state, :smtputf8_headers, false)]
+      # Two spellings of one recipient (alice@Local.Test, alice@local.test.)
+      # are one address once normalized: one RCPT for it.
+      result = transaction(socket, from, Enum.uniq(rcpts), raw, mailbox, server(state), utf8_opts)
       close_socket(socket, state)
       result
     end
   end
 
-  defp transaction(socket, from, rcpts, raw, mailbox) do
+  defp transaction(socket, from, rcpts, raw, mailbox, server, utf8_opts) do
     with :ok <- read_lmtp_ok(socket),
-         :ok <- send_cmd(socket, "LHLO feathermail.local"),
-         :ok <- send_cmd(socket, "MAIL FROM:<#{from}>"),
-         :ok <- Enum.reduce_while(rcpts, :ok, fn rcpt, _acc ->
-           case send_cmd(socket, "RCPT TO:<#{rcpt |> rewrite_recipient(mailbox)}>") do
-             :ok -> {:cont, :ok}
-             {:error, err} -> {:halt, {:error, err}}
-           end
-         end),
+         {:ok, lhlo} <- lhlo(socket),
+         {:ok, parameters} <- mail_parameters(from, rcpts, raw, lhlo, server, utf8_opts),
+         :ok <- send_cmd(socket, "MAIL FROM:<#{from}>#{parameters}"),
+         :ok <-
+           Enum.reduce_while(rcpts, :ok, fn rcpt, _acc ->
+             case send_cmd(socket, "RCPT TO:<#{rcpt |> rewrite_recipient(mailbox)}>") do
+               :ok -> {:cont, :ok}
+               {:error, err} -> {:halt, {:error, err}}
+             end
+           end),
          :ok <- send_cmd(socket, "DATA"),
          :ok <- socket_send(socket, raw <> "\r\n.\r\n"),
          :ok <- read_lmtp_ok(socket) do
@@ -178,9 +197,45 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
   end
 
   defp rewrite_recipient(address, mailbox) do
-    [local_part, domain] = String.split(address, "@", parts: 2)
-    rewritten = "#{local_part}#{@recipient_delimiter}#{mailbox}@#{domain}"
-    rewritten
+    case Feather.Address.split(address) do
+      {local_part, nil} -> "#{local_part}#{@recipient_delimiter}#{mailbox}"
+      {local_part, domain} -> "#{local_part}#{@recipient_delimiter}#{mailbox}@#{domain}"
+    end
+  end
+
+  # The whole LHLO reply, for the extensions it lists. It may span several
+  # reads; the last line has a space after the code.
+  defp lhlo(socket) do
+    with :ok <- socket_send(socket, "LHLO feathermail.local\r\n"),
+         do: read_reply(socket, "")
+  end
+
+  defp read_reply(socket, acc) do
+    recv =
+      if is_tuple(socket) and elem(socket, 0) == :sslsocket,
+        do: :ssl.recv(socket, 0, 3000),
+        else: :gen_tcp.recv(socket, 0, 3000)
+
+    with {:ok, data} <- recv do
+      reply = acc <> data
+
+      cond do
+        not Regex.match?(~r/(?:\A|\n)\d{3}(?: [^\n]*|\r?)\n\z/, reply) -> read_reply(socket, reply)
+        String.starts_with?(reply, "2") -> {:ok, reply}
+        true -> {:error, reply}
+      end
+    end
+  end
+
+  # All or nothing: an LMTP transaction delivers to the local mailboxes in
+  # one go. "250-SMTPUTF8=1" doesn't count, as for SMTP.
+  defp mail_parameters(from, rcpts, raw, lhlo, server, opts) do
+    offered? = Regex.match?(~r/^250[- ]SMTPUTF8\r?$/mi, lhlo)
+
+    case Feather.Address.mail_parameters(from, rcpts, raw, offered?, opts) do
+      {:ok, parameters, _rcpts, []} -> {:ok, parameters}
+      _ -> {:error, {:smtputf8_unsupported, server}}
+    end
   end
 
   defp connect(%{mode: :unix, path: path}) do
@@ -216,13 +271,11 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
     :gen_tcp.send(socket, data)
   end
 
-
   defp read_lmtp_ok(socket) when is_tuple(socket) and elem(socket, 0) == :sslsocket do
     read_lmtp_ok_ssl(socket)
   end
 
   defp read_lmtp_ok(socket), do: read_lmtp_ok_tcp(socket)
-
 
   defp read_lmtp_ok_ssl(socket) do
     case :ssl.recv(socket, 0, 3000) do
@@ -253,5 +306,4 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
   defp close_socket(socket, _) do
     :gen_tcp.close(socket)
   end
-
 end

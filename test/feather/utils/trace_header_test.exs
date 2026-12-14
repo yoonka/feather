@@ -41,6 +41,10 @@ defmodule Feather.Utils.TraceHeaderTest do
     assert TraceHeader.protocol(true, false, true) == "ESMTPA"
     assert TraceHeader.protocol(true, true, false) == "ESMTPS"
     assert TraceHeader.protocol(true, true, true) == "ESMTPSA"
+    assert TraceHeader.protocol(true, false, false, true) == "UTF8SMTP"
+    assert TraceHeader.protocol(true, true, false, true) == "UTF8SMTPS"
+    assert TraceHeader.protocol(true, false, true, true) == "UTF8SMTPA"
+    assert TraceHeader.protocol(true, true, true, true) == "UTF8SMTPSA"
   end
 
   test "counts Received: fields in the header section only" do

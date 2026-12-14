@@ -55,6 +55,11 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
     - `:port` (optional, default: `25`) — the port to connect to.
     - `:unreachable_ttl` (optional, default: `300`) — seconds to skip a
       host after it could not be reached.
+    - `:smtputf8_headers` (optional, default: `false`) — also send the
+      `SMTPUTF8` parameter when only the headers hold UTF-8 (the envelope
+      is ASCII) and the next server offers it. RFC 6531 asks for it, but
+      a relay further on may then refuse to pass the message to a server
+      without SMTPUTF8; without it, such mail goes as plain 8-bit mail.
 
   ## Example
 
@@ -98,11 +103,16 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
   @impl true
   def init_session(opts) do
     %{
-      hostname: Keyword.get(opts, :hostname, Keyword.get(opts, :domain, "localhost")),
+      # EHLO takes an ASCII name (RFC 6531 §3.7.1).
+      hostname:
+        Feather.Address.to_ascii!(
+          Keyword.get(opts, :hostname, Keyword.get(opts, :domain, "localhost"))
+        ),
       tls: Keyword.get(opts, :tls, :always),
       tls_options: Keyword.get(opts, :tls_options, []),
       port: Keyword.get(opts, :port, 25),
       unreachable_ttl: Keyword.get(opts, :unreachable_ttl, 300),
+      smtputf8_headers: Keyword.get(opts, :smtputf8_headers, false),
       # A test hook; see resolve/2.
       dns: Keyword.get(opts, :dns, &dns_lookup/2),
       local_domains: Keyword.get(opts, :local_domains, [])
@@ -165,7 +175,10 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
                 "[REMOTE] MX host #{host} failed #{rcpt} for #{domain}: #{inspect(reason)}"
               )
 
-        {permanent, temporary} = Enum.split_with(failures, fn {_, r} -> Remote.permanent?(r) end)
+        {permanent, temporary} =
+          failures
+          |> Enum.map(&keep_temporary(&1, pending))
+          |> Enum.split_with(fn {_, r} -> Remote.permanent?(r) and not utf8_unsupported?(r) end)
 
         if temporary == [],
           do: {:halt, {rejected ++ permanent, []}},
@@ -174,6 +187,21 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
 
     rejected ++ pending
   end
+
+  # A host without SMTPUTF8 says nothing about the next one. But when an
+  # earlier host only failed for now, it may yet take the message.
+  defp keep_temporary({rcpt, reason}, pending) do
+    case List.keyfind(pending, rcpt, 0) do
+      {_, earlier} when earlier != :no_mx_hosts ->
+        if utf8_unsupported?(reason), do: {rcpt, earlier}, else: {rcpt, reason}
+
+      _ ->
+        {rcpt, reason}
+    end
+  end
+
+  defp utf8_unsupported?({:smtputf8_unsupported, _host}), do: true
+  defp utf8_unsupported?(_reason), do: false
 
   # RFC 5321 §5.1: each address of the host in turn, IPv4 first, until
   # one can be reached. An SMTP reply, even a refusal, ends the host.
@@ -201,7 +229,8 @@ defmodule FeatherAdapters.Delivery.MXDelivery do
   defp try_addresses([address | rest], host, email, state) do
     case Remote.send(email, smtp_options(address, host, state),
            unreachable_ttl: state.unreachable_ttl,
-           name: host
+           name: host,
+           smtputf8_headers: Map.get(state, :smtputf8_headers, false)
          ) do
       {:error, reason} = error ->
         if rest != [] and unreachable?(reason),

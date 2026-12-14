@@ -71,8 +71,8 @@ defmodule FeatherAdapters.Access.BackscatterGuard.AliasFile do
   defp normalize_domains(opts) do
     case Keyword.get(opts, :domains) || Keyword.get(opts, :domain) do
       nil -> nil
-      domain when is_binary(domain) -> MapSet.new([String.downcase(domain)])
-      domains when is_list(domains) -> MapSet.new(domains, &String.downcase/1)
+      domain when is_binary(domain) -> MapSet.new([Feather.Address.to_ascii!(domain)])
+      domains when is_list(domains) -> MapSet.new(domains, &Feather.Address.to_ascii!/1)
     end
   end
 

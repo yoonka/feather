@@ -9,10 +9,10 @@ defmodule FeatherAdapters.Access.BackscatterGuard.StaticList do
 
   def valid_recipient?(address, opts) do
     users = Keyword.get(opts, :users, [])
-    normalized = String.downcase(address)
+    normalized = Feather.Address.comparable(address)
 
     Enum.any?(users, fn user ->
-      String.downcase(user) == normalized
+      Feather.Address.comparable(user) == normalized
     end)
   end
 end
