@@ -170,11 +170,17 @@ defmodule FeatherAdapters.Delivery.LMTPDelivery do
            end
          end),
          :ok <- send_cmd(socket, "DATA"),
-         :ok <- socket_send(socket, raw <> "\r\n.\r\n"),
+         :ok <- socket_send(socket, [raw, data_end(raw)]),
          :ok <- read_lmtp_ok(socket) do
       _ = send_cmd(socket, "QUIT")
       :ok
     end
+  end
+
+  # The session hands over messages that end in CRLF; one that doesn't (a
+  # message queued by an earlier version, say) gets its own before the marker.
+  defp data_end(raw) do
+    if String.ends_with?(raw, "\r\n"), do: ".\r\n", else: "\r\n.\r\n"
   end
 
   defp rewrite_recipient(address, mailbox) do

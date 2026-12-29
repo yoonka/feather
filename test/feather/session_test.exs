@@ -241,7 +241,8 @@ defmodule Feather.SessionTest do
       assert raw =~ ~r/\AReceived: from client\.test \(\[127\.0\.0\.1\]\)\r\n/
       assert raw =~ "by mta.test (Feather) with ESMTP id "
       assert raw =~ "for <rcpt@mta.test>;"
-      assert String.ends_with?(raw, "Subject: hi\r\n\r\nbody")
+      # gen_smtp hands over the data without its last CRLF; the session puts it back.
+      assert String.ends_with?(raw, "Subject: hi\r\n\r\nbody\r\n")
       assert meta.helo == "client.test"
       assert String.starts_with?(raw, meta.received_header)
     end

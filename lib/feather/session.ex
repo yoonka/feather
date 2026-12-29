@@ -45,12 +45,15 @@ defmodule Feather.Session do
     tls_active? = Map.get(state, :tls_active, false)
     max_size = opts[:max_size] || 10_485_760  # 10MB default
 
-    # Base extensions available in all modes
+    # Base extensions available in all modes. Not ENHANCEDSTATUSCODES: RFC
+    # 2034 §4 then wants an enhanced code on every 2xx/4xx/5xx reply, and
+    # gen_smtp answers NOOP, RSET, MAIL, RCPT, QUIT and its syntax and
+    # sequence errors without one ("250 sender Ok"). Advertise it again once
+    # our gen_smtp fork gives those replies codes.
     smtp_extensions = [
       {~c"SIZE", ~c"#{max_size}"},
       {~c"PIPELINING", true},
-      {~c"8BITMIME", true},
-      {~c"ENHANCEDSTATUSCODES", true}
+      {~c"8BITMIME", true}
     ]
 
     # Only advertise AUTH on an encrypted connection: after STARTTLS, or from
@@ -198,6 +201,8 @@ defmodule Feather.Session do
 
   @impl true
   def handle_DATA(from, to, data, %{meta: meta} = state) do
+    data = restore_final_crlf(data)
+
     case validate_data(data, state) do
       {:ok, sanitized} ->
         # RFC 5321 §4.4: every hop MUST prepend its own Received: field. It
@@ -259,6 +264,16 @@ defmodule Feather.Session do
         {:error, reason, %{state | mail_from?: false}}
     end
   end
+
+  # gen_smtp ends DATA at CRLF "." CRLF and drops all five bytes, so the CRLF
+  # that ends the message's last line goes with the marker (RFC 5321 §4.1.1.4
+  # counts it as part of the message). It is put back here, so that adapters,
+  # the spool and local mailboxes get a message whose every line ends in CRLF
+  # (RFC 5322 §2.1). An empty message (the marker right after the 354) stays
+  # empty. Remote and LMTPDelivery send ".\r\n" alone after a message that
+  # ends in CRLF, so nothing is added on the wire.
+  defp restore_final_crlf(""), do: ""
+  defp restore_final_crlf(data), do: data <> "\r\n"
 
   # RFC 5321 §6.3: a message whose Received: count exceeds a large threshold
   # is assumed to be in a routing loop and is rejected. The RFC asks for a

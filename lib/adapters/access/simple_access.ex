@@ -15,6 +15,8 @@ defmodule FeatherAdapters.Access.SimpleAccess do
     against a list of allowed patterns.
   - If **any pattern matches**, the recipient is accepted.
   - If **no patterns match**, the session is halted with a `550` error.
+  - `Postmaster` without a domain is always accepted, in any case: RFC 5321
+    §4.5.1 requires every server to accept it.
 
   ## Configuration
 
@@ -65,7 +67,8 @@ defmodule FeatherAdapters.Access.SimpleAccess do
 
   @impl true
   def rcpt(recipient, meta, %{patterns: patterns} = state) do
-    if Enum.any?(patterns, &Regex.match?(&1, recipient)) do
+    if FeatherAdapters.Access.Address.postmaster?(recipient) or
+         Enum.any?(patterns, &Regex.match?(&1, recipient)) do
       {:ok, meta, state}
     else
       {:halt, {:user_not_allowed, recipient}, state}

@@ -38,7 +38,7 @@ defmodule FeatherAdapters.Delivery.LMTPDeliveryTest do
 
       {:ok, "DATA" <> _} ->
         :gen_tcp.send(socket, "354 go ahead\r\n")
-        read_data(socket)
+        send(test, {:data, read_data(socket, "")})
         send(test, {:delivered, Enum.reverse(rcpts)})
         :gen_tcp.send(socket, "250 2.0.0 delivered\r\n")
         session(socket, test, rcpts)
@@ -61,10 +61,11 @@ defmodule FeatherAdapters.Delivery.LMTPDeliveryTest do
     session(socket, test, rcpts)
   end
 
-  defp read_data(socket) do
+  # The message as sent, without the ".\r\n" line that ends it.
+  defp read_data(socket, acc) do
     case :gen_tcp.recv(socket, 0, 5_000) do
-      {:ok, ".\r\n"} -> :ok
-      {:ok, _line} -> read_data(socket)
+      {:ok, ".\r\n"} -> acc
+      {:ok, line} -> read_data(socket, acc <> line)
     end
   end
 
@@ -109,5 +110,24 @@ defmodule FeatherAdapters.Delivery.LMTPDeliveryTest do
     bad = reply_of(deliver(port, ["bad@mda.test"]))
     assert bad =~ ~r/\A550 5\.0\.0 Remote server 127\.0\.0\.1 rejected: 550 5\.1\.1/
     refute Adapter.temporary?(bad)
+  end
+
+  describe "the end of the message" do
+    test "a message that ends in CRLF is sent as is, with no empty line added" do
+      port = start_mda()
+      assert {:ok, _meta, _state} = deliver(port, ["u@mda.test"])
+      assert_receive {:data, @raw}
+    end
+
+    test "a message without its last CRLF gets one before the marker" do
+      port = start_mda()
+      state = LMTPDelivery.init_session(host: "127.0.0.1", port: port)
+      raw = String.trim_trailing(@raw, "\r\n")
+
+      assert {:ok, _meta, _state} =
+               LMTPDelivery.deliver(raw, %{from: "a@sender.test", to: ["u@mda.test"]}, state)
+
+      assert_receive {:data, @raw}
+    end
   end
 end

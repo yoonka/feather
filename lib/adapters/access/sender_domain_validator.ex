@@ -14,7 +14,8 @@ defmodule FeatherAdapters.Access.SenderDomainValidator do
   This adapter can operate in two modes:
 
   ### 1. Allowed Domains (Whitelist)
-    * `:allowed_domains` — list of domains allowed to send through this server
+    * `:allowed_domains` — list of domains allowed to send through this server,
+      compared case-insensitively (RFC 5321 §2.4)
 
   ### 2. Authenticated Users Bypass
     * `:require_auth_for_relay` — if true, authenticated users can send from any domain
@@ -50,7 +51,7 @@ defmodule FeatherAdapters.Access.SenderDomainValidator do
     require_auth = Keyword.get(opts, :require_auth_for_relay, false)
 
     %{
-      allowed_domains: MapSet.new(allowed_domains),
+      allowed_domains: FeatherAdapters.Access.Address.domain_set(allowed_domains),
       require_auth_for_relay: require_auth
     }
   end
@@ -68,7 +69,7 @@ defmodule FeatherAdapters.Access.SenderDomainValidator do
 
       true ->
         # Extract domain from email address
-        domain = extract_domain(from)
+        domain = FeatherAdapters.Access.Address.domain(from)
 
         if MapSet.member?(allowed, domain) do
           {:ok, meta, state}
@@ -81,11 +82,4 @@ defmodule FeatherAdapters.Access.SenderDomainValidator do
   @impl true
   def format_reason({:sender_not_authorized, from}),
     do: "550 5.7.1 Sender domain not authorized for relay: #{from}"
-
-  defp extract_domain(email) do
-    case String.split(email, "@") do
-      [_user, domain] -> domain
-      _ -> ""
-    end
-  end
 end

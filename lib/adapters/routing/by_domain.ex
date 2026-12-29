@@ -22,8 +22,8 @@ defmodule FeatherAdapters.Routing.ByDomain do
   Accepts the following options:
 
     * `:routes` - a map of domain names to delivery adapters, each a
-      `{Module, options}` tuple. You may also provide a `:default` key to
-      handle unmatched domains. Without it, a recipient in an unmatched
+      `{Module, options}` tuple; domains match case-insensitively. You may
+      also provide a `:default` key to handle unmatched domains. Without it, a recipient in an unmatched
       domain fails permanently (`550 5.4.4`); the other recipients are
       still delivered.
     * `:transformers` - transformers applied before recipients are
@@ -63,7 +63,7 @@ defmodule FeatherAdapters.Routing.ByDomain do
 
   @impl true
   def init_session(opts) do
-    %{routes: Keyword.fetch!(opts, :routes)}
+    %{routes: opts |> Keyword.fetch!(:routes) |> normalize_routes()}
   end
 
   @impl true
@@ -118,10 +118,19 @@ defmodule FeatherAdapters.Routing.ByDomain do
   # allows <postmaster>) goes to :default; one with several @ is malformed.
   defp route_for(email, routes) do
     case String.split(email, "@") do
-      [_user, domain] -> Map.get(routes, domain, Map.get(routes, :default))
+      [_user, domain] -> Map.get(routes, String.downcase(domain), Map.get(routes, :default))
       [_user] -> Map.get(routes, :default)
       _ -> nil
     end
+  end
+
+  # Domains are case-insensitive (RFC 5321 §2.4): route keys are lowercased
+  # once here, and each recipient's domain when it is looked up.
+  defp normalize_routes(routes) do
+    Map.new(routes, fn
+      {domain, route} when is_binary(domain) -> {String.downcase(domain), route}
+      other -> other
+    end)
   end
 
   @impl true

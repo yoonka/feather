@@ -161,4 +161,20 @@ defmodule FeatherAdapters.Routing.ByDomainTest do
 
     assert_received {:delivered, :remote, _raw, %{to: ["postmaster"]}}
   end
+
+  test "domains match case-insensitively, in the routes and in the recipients" do
+    state =
+      ByDomain.init_session(
+        routes: %{
+          "Example.COM" => {CapturingDelivery, [tag: :local]},
+          :default => {CapturingDelivery, [tag: :remote]}
+        }
+      )
+
+    meta = %{from: "", to: ["a@example.com", "b@EXAMPLE.com", "c@other.test"]}
+    assert {:ok, _meta, _state} = ByDomain.deliver(@msg, meta, state)
+
+    assert_received {:delivered, :local, _raw, %{to: ["a@example.com", "b@EXAMPLE.com"]}}
+    assert_received {:delivered, :remote, _raw, %{to: ["c@other.test"]}}
+  end
 end
