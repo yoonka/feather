@@ -5,6 +5,8 @@ defmodule FeatherAdapters.Access.RelayControl do
   This adapter implements the canonical SMTP relay decision rule:
 
   - If the recipient domain is local → **ACCEPT** (not a relay)
+  - Else if the recipient is `Postmaster` without a domain → **ACCEPT**
+    (RFC 5321 §4.5.1 requires every server to accept it)
   - Else if the client IP is trusted → **ACCEPT** (trusted relay)
   - Else if the session is authenticated → **ACCEPT** (authenticated relay)
   - Otherwise → **REJECT** with `550 5.7.1 Relaying denied`
@@ -23,7 +25,8 @@ defmodule FeatherAdapters.Access.RelayControl do
 
   ## Configuration
 
-  * `:local_domains` — List of domains that this server accepts mail for (not relaying)
+  * `:local_domains` — List of domains that this server accepts mail for (not relaying).
+    Domains are compared case-insensitively (RFC 5321 §2.4).
   * `:trusted_ips` — List of IP addresses/CIDRs/keywords allowed to relay
 
   IP rule formats:
@@ -93,7 +96,7 @@ defmodule FeatherAdapters.Access.RelayControl do
 
   @behaviour FeatherAdapters.Adapter
 
-  alias FeatherAdapters.Access.IPUtils
+  alias FeatherAdapters.Access.{Address, IPUtils}
 
   @impl true
   def init_session(opts) do
@@ -117,7 +120,7 @@ defmodule FeatherAdapters.Access.RelayControl do
       |> Enum.reject(&is_nil/1)
 
     %{
-      local_domains: MapSet.new(local_domains),
+      local_domains: Address.domain_set(local_domains),
       trusted_ips: parsed_ips
     }
   end
@@ -125,11 +128,15 @@ defmodule FeatherAdapters.Access.RelayControl do
   @impl true
   def rcpt(recipient, meta, %{local_domains: local_domains, trusted_ips: trusted_ips} = state) do
     # Extract domain from recipient email
-    domain = extract_domain(recipient)
+    domain = Address.domain(recipient)
 
     cond do
       # 1. Local domain - not a relay, always accept
       MapSet.member?(local_domains, domain) ->
+        {:ok, meta, state}
+
+      # RFC 5321 §4.5.1: <Postmaster> without a domain is always local.
+      Address.postmaster?(recipient) ->
         {:ok, meta, state}
 
       # 2. Trusted IP - allow relay
@@ -151,13 +158,6 @@ defmodule FeatherAdapters.Access.RelayControl do
     do: "550 5.7.1 Relaying denied for <#{recipient}>"
 
   # Private functions
-
-  defp extract_domain(email) do
-    case String.split(email, "@") do
-      [_local, domain] -> domain
-      _ -> ""
-    end
-  end
 
   defp ip_is_trusted?(%{ip: client_ip}, trusted_ips) do
     Enum.any?(trusted_ips, fn rule ->
