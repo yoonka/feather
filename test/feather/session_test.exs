@@ -375,4 +375,63 @@ defmodule Feather.SessionTest do
       assert {:stop, :normal, ^state} = Session.handle_info(:close_session, state)
     end
   end
+
+  defmodule RecordMeta do
+    # Adds to meta at each step, as AuthResults adapters do at DATA.
+    def ehlo(exts, meta, st),
+      do: {:ok, Map.put(meta, :ehlo_note, true), st} |> then(&put_exts(&1, exts))
+
+    def auth(_creds, meta, st), do: {:ok, Map.put(meta, :user, "alice"), st}
+    def mail(from, meta, st), do: {:ok, Map.put(meta, :tx_from, from), st}
+
+    def data(_raw, meta, %{pid: pid} = st) do
+      send(pid, {:meta, meta})
+      {:ok, Map.update(meta, :auth_results, [:first], &(&1 ++ [:more])), st}
+    end
+
+    defp put_exts({:ok, meta, st}, exts), do: {:ok, Map.put(meta, :extensions, exts), st}
+  end
+
+  describe "meta between the messages of a connection" do
+    setup do
+      {:ok, _banner, state} = Session.init("mta.test", 1, {127, 0, 0, 1}, [])
+      %{state: %{state | pipeline: [{RecordMeta, %{pid: self()}}]}}
+    end
+
+    defp message(state, from) do
+      {:ok, state} = Session.handle_MAIL(from, state)
+      {:ok, state} = Session.handle_RCPT("rcpt@mta.test", state)
+
+      {:ok, _reply, state} =
+        Session.handle_DATA(from, ["rcpt@mta.test"], "Subject: s\r\n\r\nb", state)
+
+      assert_receive {:meta, meta}
+      {meta, state}
+    end
+
+    test "each transaction starts from what the connection established", %{state: state} do
+      {:ok, _exts, state} = Session.handle_EHLO("client.test", [], state)
+      {:ok, state} = Session.handle_AUTH(:plain, "alice", "secret", state)
+
+      {first, state} = message(state, "a@client.test")
+      assert first.tx_from == "a@client.test"
+      refute Map.has_key?(first, :auth_results)
+
+      {second, state} = message(state, "b@client.test")
+      # The first message's results and sender are gone; the connection's
+      # IP, EHLO name and identity stay.
+      refute Map.has_key?(second, :auth_results)
+      assert second.tx_from == "b@client.test"
+      assert %{ip: {127, 0, 0, 1}, helo: "client.test", user: "alice", ehlo_note: true} = second
+
+      # RSET, and a new EHLO, start afresh too.
+      {:ok, state} = Session.handle_MAIL("c@client.test", state)
+      state = Session.handle_RSET(state)
+      refute Map.has_key?(state.meta, :tx_from)
+
+      {:ok, state} = Session.handle_MAIL("c@client.test", state)
+      {:ok, _exts, state} = Session.handle_EHLO("client.test", [], state)
+      refute Map.has_key?(state.meta, :tx_from)
+    end
+  end
 end

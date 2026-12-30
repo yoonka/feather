@@ -20,6 +20,13 @@ defmodule Feather.Session do
       hostname: hostname,
       pipeline: pipeline,
       meta: %{ip: ip},
+      # What the connection has established: the IP, the EHLO name, the
+      # authenticated identity, and whatever adapters added at those steps.
+      # Every transaction starts from it (at MAIL, RSET, after DATA, and at
+      # EHLO/HELO), so nothing one message recorded is read for the next:
+      # a DMARC adapter must not see an earlier message's DKIM or ARC
+      # results.
+      connection_meta: %{ip: ip},
       opts: options,
       # Tracks whether a MAIL FROM has been accepted in the current
       # transaction. Used to enforce RFC 5321 §4.3.2 command ordering for
@@ -82,7 +89,7 @@ defmodule Feather.Session do
 
     # Allow adapters to modify extensions via ehlo/3 callback
     meta =
-      state.meta
+      connection_meta(state)
       |> Map.put(:extensions, smtp_extensions)
       |> Map.put(:helo, domain)
 
@@ -97,7 +104,8 @@ defmodule Feather.Session do
         # carry the configured values, so each keyword is advertised once.
         # An accepted EHLO resets the transaction in gen_smtp (RFC 5321 §4.1.4).
         {:ok, merge_extensions(final_extensions, extensions),
-         %{updated_state | meta: clean_meta, mail_from?: false}}
+         %{updated_state | meta: clean_meta, mail_from?: false}
+         |> Map.put(:connection_meta, clean_meta)}
 
       {:error, reason, failed_state} ->
         {:error, reason, failed_state}
@@ -106,12 +114,16 @@ defmodule Feather.Session do
 
   @impl true
   def handle_HELO(domain, state) do
-    state = %{state | meta: Map.put(state.meta, :helo, domain)} |> Map.put(:esmtp?, false)
+    state =
+      %{state | meta: Map.put(connection_meta(state), :helo, domain)} |> Map.put(:esmtp?, false)
 
     # An accepted HELO resets the transaction in gen_smtp (RFC 5321 §4.1.4).
     case step(:helo, domain, state) do
-      {:ok, new_state} -> {:ok, %{new_state | mail_from?: false}}
-      error -> error
+      {:ok, new_state} ->
+        {:ok, %{new_state | mail_from?: false} |> Map.put(:connection_meta, new_state.meta)}
+
+      error ->
+        error
     end
   end
 
@@ -120,7 +132,9 @@ defmodule Feather.Session do
     case run_step(:auth, {username, password}, state) do
       {:ok, new_state} ->
         notify_auth_result(:ok, {username, password}, new_state)
-        {:ok, Map.put(new_state, :authenticated?, true)}
+
+        {:ok,
+         new_state |> Map.put(:connection_meta, new_state.meta) |> Map.put(:authenticated?, true)}
 
       {:halt, mod, reason, new_state} ->
         reply = format_reason({mod, reason})
@@ -160,7 +174,8 @@ defmodule Feather.Session do
       # this covers the whole transaction.
       {:error, "530 5.7.0 Must issue a STARTTLS command first", state}
     else
-      case step(:mail, from, state) do
+      # A new transaction: nothing from the last one carries over.
+      case step(:mail, from, %{state | meta: connection_meta(state)}) do
         {:ok, new_state} -> {:ok, %{new_state | mail_from?: true}}
         {:error, _reply, _state} = err -> err
       end
@@ -219,7 +234,7 @@ defmodule Feather.Session do
         # spam/policy-rejected mail and then bounce it (backscatter).
         case step(:data, sanitized, delivery_state) do
           {:error, reply, rejected_state} ->
-            {:error, reply, rejected_state}
+            {:error, reply, end_transaction(rejected_state)}
 
           {:ok, accepted_state} ->
             # RFC 5321 §6.1: the 250 makes us responsible for the message, so
@@ -248,17 +263,23 @@ defmodule Feather.Session do
                   Feather.Delivery.complete(ticket, sanitized, hostname, result)
                 end)
 
-                {:ok, "2.0.0 OK: message queued for delivery", accepted_state}
+                {:ok, "2.0.0 OK: message queued for delivery", end_transaction(accepted_state)}
 
               {:error, reply} ->
-                {:error, reply, accepted_state}
+                {:error, reply, end_transaction(accepted_state)}
             end
         end
 
       {:error, reason} ->
-        {:error, reason, %{state | mail_from?: false}}
+        {:error, reason, end_transaction(state)}
     end
   end
+
+  # After DATA, whatever its outcome, the next transaction starts afresh.
+  defp end_transaction(state), do: %{state | meta: connection_meta(state), mail_from?: false}
+
+  # A state built without one (as in some tests) keeps its meta.
+  defp connection_meta(state), do: Map.get(state, :connection_meta, state.meta)
 
   # RFC 5321 §6.3: a message whose Received: count exceeds a large threshold
   # is assumed to be in a routing loop and is rejected. The RFC asks for a
@@ -305,7 +326,7 @@ defmodule Feather.Session do
   # the next callback that matched on the map crash the session, and that
   # crash report printed the full session state to the log.
   @impl true
-  def handle_RSET(state), do: %{state | mail_from?: false}
+  def handle_RSET(state), do: end_transaction(state)
 
   @impl true
   def handle_STARTTLS(state) do
