@@ -26,6 +26,10 @@ mta_pipeline = [
   # (and meta[:received_spf]) for the AuthenticationResults transformer below.
   {FeatherAdapters.AuthResults.SPF, on_fail: :pass_through},
   {FeatherAdapters.AuthResults.DKIM, on_fail: :pass_through},
+  # RFC 8617 ARC: validates the chain that forwarders and lists added,
+  # records arc=pass/fail/none and keeps the chain on meta[:arc]. Never
+  # rejects. Before DMARC, so a trusted-sealer override can read it.
+  {FeatherAdapters.AuthResults.ARC, []},
   {FeatherAdapters.AuthResults.DMARC, on_fail: :pass_through},
 
   {FeatherAdapters.Routing.ByDomain,
@@ -41,13 +45,15 @@ mta_pipeline = [
           #    own authserv_id — BEFORE we stamp our own. Order this FIRST.
           #
           #    On an inbound hop the set stays narrow: `received` is the trace
-          #    chain and `dkim-signature` is the sender's own signature, so
-          #    stripping either destroys evidence the mailbox still needs.
-          #    Strip those on the *submission* hop instead, where the client is
-          #    the untrusted party.
+          #    chain, `dkim-signature` is the sender's own signature, and the
+          #    `arc-*` fields are the chain intermediaries sealed (RFC 8617).
+          #    These are signed or trace evidence, not claims to distrust: a
+          #    forged one fails verification, while stripping a real ARC
+          #    chain breaks it for every later hop. Strip them on the
+          #    *submission* hop instead, where the client is the untrusted
+          #    party (the HeaderSanitizer defaults do).
           {FeatherAdapters.Transformers.HeaderSanitizer,
            headers: ~w(authentication-results
-                       arc-seal arc-message-signature arc-authentication-results
                        x-spam-status x-spam-flag x-spam-score)},
 
           # 2. Stamp our verdict: Authentication-Results + Received-SPF.

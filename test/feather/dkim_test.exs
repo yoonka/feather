@@ -348,7 +348,9 @@ defmodule Feather.DKIMTest do
           "bh=YQ==; b=YQ==; " <> tag <> "\r\n" <> @message
       end
 
+      # An empty tag, too.
       for tag <- [
+            "; n=x",
             "l=" <> digits,
             "t=" <> digits,
             "x=" <> digits,

@@ -3,7 +3,7 @@ defmodule FeatherAdapters.AuthResults do
   Shared helpers for the RFC 7601 *Authentication-Results* adapter family.
 
   Each adapter in `FeatherAdapters.AuthResults.*` performs one
-  authentication check (SPF, DKIM, DMARC) and records a structured
+  authentication check (SPF, DKIM, DMARC, ARC) and records a structured
   entry on `meta[:auth_results]`. A downstream
   `FeatherAdapters.Transformers.AuthenticationResults` transformer
   consolidates those entries into a single header on the delivered
@@ -12,7 +12,7 @@ defmodule FeatherAdapters.AuthResults do
   An entry has the shape:
 
       %{
-        method: :spf | :dkim | :dmarc,
+        method: :spf | :dkim | :dmarc | :arc,
         result: :pass | :fail | :softfail | :neutral | :none
               | :temperror | :permerror | :policy,
         properties: [ {"smtp.mailfrom", "user@example.org"}, ... ]
@@ -41,7 +41,7 @@ defmodule FeatherAdapters.AuthResults do
 
   alias Feather.Logger
 
-  @type method :: :spf | :dkim | :dmarc
+  @type method :: :spf | :dkim | :dmarc | :arc
   @type result ::
           :pass | :fail | :softfail | :neutral | :none
           | :temperror | :permerror | :policy

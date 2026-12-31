@@ -22,17 +22,16 @@ defmodule Feather.DKIM.TagList do
 
   @doc """
   Parses a tag list. Returns `{:ok, map}` or `{:error, reason}` where
-  `reason` is `:duplicate_tag`, `:malformed_tag` or `:invalid_tag_name`.
+  `reason` is `:duplicate_tag`, `:empty_tag`, `:malformed_tag` or
+  `:invalid_tag_name`.
   """
   @spec parse(String.t()) :: {:ok, t()} | {:error, atom()}
   def parse(value) when is_binary(value) do
     value
     |> :binary.split(";", [:global])
+    |> drop_trailing_blank()
     |> Enum.reduce_while({:ok, %{}}, fn segment, {:ok, acc} ->
       case parse_segment(segment) do
-        :skip ->
-          {:cont, {:ok, acc}}
-
         {:ok, name, val} ->
           if Map.has_key?(acc, name),
             do: {:halt, {:error, :duplicate_tag}},
@@ -44,11 +43,18 @@ defmodule Feather.DKIM.TagList do
     end)
   end
 
+  # The grammar (RFC 6376 §3.2) allows one trailing ";", and nothing
+  # empty between two semicolons.
+  defp drop_trailing_blank(segments) do
+    case Enum.split(segments, -1) do
+      {rest, [last]} -> if blank?(last), do: rest, else: segments
+      _ -> segments
+    end
+  end
+
   defp parse_segment(segment) do
     if blank?(segment) do
-      # Only a trailing ";" (or an empty list) is allowed by the grammar;
-      # being lenient about empty segments in the middle costs nothing.
-      :skip
+      {:error, :empty_tag}
     else
       case :binary.split(segment, "=") do
         [name, val] ->
