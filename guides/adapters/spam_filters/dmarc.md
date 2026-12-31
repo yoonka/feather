@@ -48,6 +48,8 @@ Default scoring:
 | Situation | Verdict |
 |---|---|
 | No `From:` header / no DMARC record | `:skip` |
+| Several `From:` fields, or addresses in different domains | `{:spam, 10.0, [:dmarc_fail, :multiple_from]}` |
+| No well-formed address in `From:` | `{:spam, 10.0, [:dmarc_fail, :bad_from]}` |
 | SPF *or* DKIM aligned | `{:ham, 0.0, [:dmarc_pass]}` |
 | Both fail, `p=none` | `{:ham, 0.0, [:dmarc_fail, :p_none]}` |
 | Both fail, `p=quarantine` | `{:spam, 6.0, [:dmarc_fail, :p_quarantine]}` |
@@ -62,7 +64,7 @@ Default scoring:
 | Mode | Behaviour |
 |---|---|
 | `:strict` | Exact domain equality. |
-| `:relaxed` (default) | Organisational-domain match (one is a suffix of the other). |
+| `:relaxed` (default) | Same organizational domain, by the public suffix list: `mail.example.com` and `news.example.com` align, `a.co.uk` and `b.co.uk` do not. |
 
 Read from the DMARC record's `aspf=` and `adkim=` tags.
 

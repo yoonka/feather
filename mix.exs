@@ -110,7 +110,8 @@ defmodule FeatherMail.MixProject do
           Feather.MailQueue.Supervisor,
           Feather.PipelineValidator,
           Feather.Delivery,
-          Feather.DNS
+          Feather.DNS,
+          Feather.DMARC
         ],
         "🧩 Adapter Behavior": [
           FeatherAdapters.Adapter
@@ -172,6 +173,7 @@ defmodule FeatherMail.MixProject do
       {:briefly, "~> 0.5.0"},
       {:gen_smtp, "1.3.1-1", hex: :gen_smtp_patched},
       {:iconv, "~> 1.0"},
+      {:domainatrex, "~> 3.2"},
       {:req, "~> 0.5"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false, warn_if_outdated: true},
       {:file_system, "~> 1.1"}

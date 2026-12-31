@@ -32,7 +32,12 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
 
   ## Verdict mapping
 
-    * No `From:` header / unparsable → `:skip`.
+    * No `From:` header → `:skip`.
+    * Several `From:` fields, or one with addresses in different domains →
+      `{:spam, score, [:dmarc_fail, :multiple_from]}`, with the `:reject`
+      score (RFC 7489 §6.6.1).
+    * A `From:` without a well-formed address →
+      `{:spam, score, [:dmarc_fail, :bad_from]}`.
     * No DMARC record published → `:skip`.
     * SPF aligned OR DKIM aligned → `{:ham, 0.0, [:dmarc_pass]}`.
     * Both unaligned/fail, policy `p=none` → `{:ham, score, [:dmarc_fail, :p_none]}`.
@@ -59,14 +64,15 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
   ## ASPF / ADKIM modes
 
     * `:strict` — exact domain equality.
-    * `:relaxed` (default) — organisational-domain match (label suffix).
+    * `:relaxed` (default) — the same organizational domain, by the public
+      suffix list: `mail.example.com` and `news.example.com` align.
 
   Read from the DMARC record's `aspf=` / `adkim=` tags.
   """
 
   use FeatherAdapters.SpamFilters
 
-  alias Feather.Logger
+  alias Feather.{DMARC, Logger}
 
   @default_scores %{none: 0.0, quarantine: 6.0, reject: 10.0}
   @default_timeout 3_000
@@ -83,8 +89,7 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
 
   @impl true
   def classify_data(rfc822, meta, state) do
-    with from_header when is_binary(from_header) <- extract_from_header(rfc822),
-         {:ok, from_domain} <- extract_domain(from_header),
+    with {:ok, from_domain} <- DMARC.from_domain(rfc822),
          {:ok, record} <- lookup_dmarc(from_domain, state.timeout) do
       policy = parse_record(record)
       policy = if state.policy_override, do: Map.put(policy, :p, state.policy_override), else: policy
@@ -119,7 +124,11 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
 
       {verdict, state}
     else
-      :no_from -> {:skip, state}
+      {:error, :no_from} -> {:skip, state}
+
+      {:error, reason} when reason in [:multiple_from, :bad_from] ->
+        {malformed_from(reason, state), state}
+
       {:error, :no_dmarc} -> {:skip, state}
       {:error, :nxdomain} -> {:skip, state}
       {:error, reason} ->
@@ -128,40 +137,12 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
     end
   end
 
-  # ---- From header extraction ---------------------------------------------
+  # RFC 7489 §6.6.1: no single domain to evaluate, so nothing can pass.
+  defp malformed_from(reason, %{mode: :report_only} = state),
+    do: {:ham, state.scores.reject, [:dmarc_fail, reason, :report_only]}
 
-  defp extract_from_header(rfc822) do
-    {headers, _body} = split_headers_body(rfc822)
-
-    case Regex.run(~r/(?im)^from:[ \t]*(.*(?:\r?\n[ \t]+.*)*)/, headers) do
-      [_, value] -> value |> String.replace(~r/\r?\n[ \t]+/, " ") |> String.trim()
-      _ -> :no_from
-    end
-  end
-
-  defp extract_domain(header_value) do
-    # Accept addresses like "Name <user@domain>" or "user@domain".
-    case Regex.run(~r/<([^>]+)>|([^\s<>]+@[^\s<>]+)/, header_value) do
-      [_, "", addr] -> domain_of(addr)
-      [_, addr] -> domain_of(addr)
-      [_, addr, _] -> domain_of(addr)
-      _ -> {:error, :bad_from}
-    end
-  end
-
-  defp domain_of(addr) do
-    case String.split(addr, "@") do
-      [_, domain] when domain != "" -> {:ok, String.downcase(domain)}
-      _ -> {:error, :bad_from}
-    end
-  end
-
-  defp split_headers_body(rfc822) do
-    case :binary.split(rfc822, ["\r\n\r\n", "\n\n"]) do
-      [h, b] -> {h, b}
-      [h] -> {h, ""}
-    end
-  end
+  defp malformed_from(reason, state),
+    do: {:spam, state.scores.reject, [:dmarc_fail, reason]}
 
   # ---- DMARC record lookup -------------------------------------------------
 
@@ -242,8 +223,10 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
       :pass not in (spf[:tags] || []) -> false
       is_nil(envelope_from) -> false
       true ->
-        env_domain = envelope_from |> domain_of() |> elem_or_nil()
-        env_domain && domain_align?(env_domain, from_domain, mode)
+        case String.split(envelope_from, "@") do
+          [_, domain] when domain != "" -> DMARC.aligned?(domain, from_domain, mode)
+          _ -> false
+        end
     end
   end
 
@@ -276,15 +259,4 @@ defmodule FeatherAdapters.SpamFilters.DMARC do
         false
     end
   end
-
-  defp domain_align?(a, b, :strict), do: String.downcase(a) == String.downcase(b)
-
-  defp domain_align?(a, b, :relaxed) do
-    a = String.downcase(a)
-    b = String.downcase(b)
-    a == b or String.ends_with?(a, "." <> b) or String.ends_with?(b, "." <> a)
-  end
-
-  defp elem_or_nil({:ok, v}), do: v
-  defp elem_or_nil(_), do: nil
 end
