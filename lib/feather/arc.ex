@@ -28,13 +28,16 @@ defmodule Feather.ARC do
   """
 
   alias Feather.ARC.{Result, Set}
-  alias Feather.DKIM.{Canonicalization, Crypto, Key, Message, TagList}
+  alias Feather.DKIM.{Canonicalization, Crypto, Key, Message, Signature, TagList}
 
   @max_sets 50
   @default_timeout 5_000
   # Sets below the newest whose AMS oldest-pass checks, at most: a valid
-  # chain of 50 would otherwise cost 99 key lookups at names it chose.
+  # chain of 50 would otherwise cost 100 key lookups at names it chose.
   @max_oldest_pass_sets 10
+  # The largest ARC field read, as for DKIM-Signature. Parsing goes by the
+  # number of folds, names and tags, so a larger one fails the chain unread.
+  @max_field_bytes Signature.max_field_bytes()
 
   @doc """
   Validates the ARC chain on `raw` (a message or a parsed
@@ -55,7 +58,7 @@ defmodule Feather.ARC do
   def verify(raw, opts) when is_binary(raw), do: verify(Message.parse(raw), opts)
 
   def verify(%Message{} = message, opts) do
-    # A chain of 50 sets may need 60 keys, all from names of its choosing.
+    # A chain of 50 sets may need 61 keys, all from names of its choosing.
     # The budget is shared by every lookup of this call.
     budget = :atomics.new(1, signed: true)
     :atomics.put(budget, 1, Keyword.get(opts, :timeout, @default_timeout))
@@ -67,13 +70,25 @@ defmodule Feather.ARC do
       as: Message.fields(message, "arc-seal")
     }
 
-    if Enum.all?(Map.values(fields), &(&1 == [])) do
-      %Result{result: :none}
-    else
-      case collect(fields) do
-        {:ok, by_instance} -> validate(message, by_instance, opts)
-        {:error, reason} -> fail(reason, [])
-      end
+    cond do
+      Enum.all?(Map.values(fields), &(&1 == [])) ->
+        %Result{result: :none}
+
+      # Before anything is parsed: what parsing costs goes by the number
+      # and size of the fields.
+      Enum.any?(Map.values(fields), &(length(&1) > @max_sets)) ->
+        fail(:too_many_sets, [])
+
+      Enum.any?(Map.values(fields), fn texts ->
+        Enum.any?(texts, &(byte_size(&1) > @max_field_bytes))
+      end) ->
+        fail(:malformed_chain, [])
+
+      true ->
+        case collect(fields) do
+          {:ok, by_instance} -> validate(message, by_instance, opts)
+          {:error, reason} -> fail(reason, [])
+        end
     end
   end
 
@@ -215,7 +230,10 @@ defmodule Feather.ARC do
   defp verify_signatures(message, sets, opts) do
     latest = List.last(sets)
     now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:second) end)
-    opts = Keyword.put(opts, :body_hashes, body_hashes(message, sets))
+    # Only the AMSes that can be checked: the newest, and the ones below it
+    # that oldest-pass examines.
+    checked = sets |> Enum.reverse() |> Enum.take(@max_oldest_pass_sets + 1)
+    opts = Keyword.put(opts, :body_hashes, body_hashes(message, checked))
 
     # §5.2 step 4.
     case verify_ams(message, latest, now, opts) do
@@ -243,13 +261,13 @@ defmodule Feather.ARC do
   # §5.2 step 5: the lowest instance from which every AMS up to N-1
   # still validates, or 0 when all do. Only the #{@max_oldest_pass_sets}
   # sets below the newest are examined; when they all validate and there
-  # are more, the lowest examined instance is the answer.
+  # are more, the answer isn't known, and is nil: an instance would say
+  # that the AMS below it failed.
   defp oldest_pass(message, sets, now, opts) do
     older = sets |> Enum.reverse() |> tl()
     examined = Enum.take(older, @max_oldest_pass_sets)
 
-    default =
-      if length(older) > @max_oldest_pass_sets, do: List.last(examined).instance, else: 0
+    default = if length(older) > @max_oldest_pass_sets, do: nil, else: 0
 
     Enum.find_value(examined, default, fn set ->
       case verify_ams(message, set, now, opts) do
@@ -459,13 +477,13 @@ defmodule Feather.ARC do
     with :error <- digits(value, max_digits), do: {:error, :malformed_signature}
   end
 
-  # String.to_integer raises on a number of a few million digits.
+  # String.to_integer raises on a number of a few million digits. White
+  # space may stand around the number, not inside it: `l=1 2` is not 12.
   defp digits(value, max) do
-    value = TagList.strip_fws(value)
-
-    if byte_size(value) <= max and Regex.match?(~r/\A[0-9]+\z/, value),
-      do: {:ok, String.to_integer(value)},
-      else: :error
+    case Regex.run(~r/\A[ \t\r\n]*([0-9]+)[ \t\r\n]*\z/, value) do
+      [_, number] when byte_size(number) <= max -> {:ok, String.to_integer(number)}
+      _ -> :error
+    end
   end
 
   defp domain(value),

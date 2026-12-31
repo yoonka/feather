@@ -28,7 +28,9 @@ defmodule FeatherAdapters.AuthResults.ARC do
     * `arc=none` when the message has no ARC header fields
 
   `header.oldest-pass` is the oldest instance whose
-  ARC-Message-Signature still validates, 0 when all do.
+  ARC-Message-Signature still validates, 0 when all do. Only the ten sets
+  below the newest are checked; when a longer chain validates in all of
+  them, the property is left out.
 
   ## `meta[:arc]`
 
@@ -91,7 +93,8 @@ defmodule FeatherAdapters.AuthResults.ARC do
   defp properties(%ARC.Result{} = result, meta) do
     [
       result.result == :fail && {"reason", reason_text(result.reason)},
-      result.result == :pass && {"header.oldest-pass", Integer.to_string(result.oldest_pass)},
+      result.result == :pass && result.oldest_pass &&
+        {"header.oldest-pass", Integer.to_string(result.oldest_pass)},
       remote_ip(meta[:ip]) && {"smtp.remote-ip", remote_ip(meta[:ip])}
     ]
     |> Enum.filter(&is_tuple/1)
