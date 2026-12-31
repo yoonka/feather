@@ -513,4 +513,22 @@ defmodule Feather.DKIMTest do
       end
     end
   end
+
+  describe "cost per signature" do
+    test "the From field is read once, not once per signature", %{rsa: key} do
+      # A From of many addresses in one domain, and ten signatures whose
+      # keys don't exist: the sort by alignment parsed From for each.
+      addresses = Enum.map_join(1..20_000, ",\r\n ", &"u#{&1}@example.com")
+      raw = "From: " <> addresses <> "\r\nSubject: x\r\n\r\nbody\r\n"
+      signed = Enum.reduce(1..10, raw, fn n, m -> sign!(m, key, selector: "s#{n}") end)
+
+      {one, _} = :timer.tc(fn -> Feather.DMARC.from_domain(signed) end)
+      {all, results} = :timer.tc(fn -> verify(signed, %{}) end)
+
+      assert length(results) == 10
+      assert Enum.all?(results, &(&1.result == :permerror))
+      # Ten parses would take ten times one; allow for the rest of the work.
+      assert all < one * 4 + 200_000
+    end
+  end
 end

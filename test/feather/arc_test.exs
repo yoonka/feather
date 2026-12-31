@@ -104,8 +104,9 @@ defmodule Feather.ARCTest do
       {:ok, [Key.record(key)]}
     end
 
-    # Sets 12 down to 3 validate; 2 and 1 aren't looked at.
-    assert %{result: :pass, oldest_pass: 3} = ARC.verify(raw, resolver: resolver)
+    # Sets 12 down to 3 validate; 2 and 1 aren't looked at, so how far back
+    # the message is unchanged isn't known (3 would say that AMS 2 failed).
+    assert %{result: :pass, oldest_pass: nil} = ARC.verify(raw, resolver: resolver)
     # The newest AMS, 13 seals, 10 older AMSes.
     assert :counters.get(calls, 1) == 24
 
@@ -114,9 +115,48 @@ defmodule Feather.ARCTest do
   end
 
   test "an absurd i= is no reason to raise" do
-    for i <- [String.duplicate("9", 2_100_000), "+1", "-1", "100"] do
+    for i <- ["+1", "-1", "100", "1 2", "1\r\n 2"] do
       raw = "ARC-Seal: i=#{i}; cv=none\r\n" <> @message
-      assert %{result: :fail, reason: :bad_instance} = ARC.verify(raw)
+      assert %{result: :fail, reason: :bad_instance} = ARC.verify(raw), inspect(i)
+    end
+
+    # Too long to be read at all.
+    raw = "ARC-Seal: i=#{String.duplicate("9", 2_100_000)}; cv=none\r\n" <> @message
+    assert %{result: :fail, reason: :malformed_chain} = ARC.verify(raw)
+  end
+
+  describe "the size of the chain's fields" do
+    defp refused_unread(raw) do
+      {micros, result} =
+        :timer.tc(fn -> ARC.verify(raw, resolver: fn _ -> flunk("a key was looked up") end) end)
+
+      # Parsing them took seconds.
+      assert micros < 500_000
+      result
+    end
+
+    test "an AAR, AMS or seal over 8 KB fails the chain unread", %{list: key} do
+      folded = Enum.map_join(1..200_000, "\r\n ", fn _ -> "x" end)
+      names = List.duplicate("", 100_000)
+      tags = Enum.map_join(1..50_000, "", &" t#{&1}=v;")
+
+      for opts <- [[ar: "mx.example; spf=pass " <> folded], [headers: names], [seal_extra: tags]] do
+        raw = Sealer.seal(@message, key, "d.example", opts)
+        assert %{result: :fail, reason: :malformed_chain} = refused_unread(raw)
+      end
+
+      # One just under the limit is read as before.
+      raw =
+        Sealer.seal(@message, key, "d.example",
+          ar: "mx.example; spf=pass " <> String.duplicate("x", 7_000)
+        )
+
+      assert %{result: :pass} = ARC.verify(raw, resolver: fn _ -> {:ok, [Key.record(key)]} end)
+    end
+
+    test "more than 50 fields of one kind fail the chain unread" do
+      ams = Enum.map_join(1..51, "", &"ARC-Message-Signature: i=#{&1}; a=rsa-sha256; b=x\r\n")
+      assert %{result: :fail, reason: :too_many_sets} = refused_unread(ams <> @message)
     end
   end
 

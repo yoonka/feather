@@ -133,6 +133,29 @@ defmodule FeatherAdapters.DMARCArcOverrideTest do
       assert micros < 50_000
     end
 
+    test "on a long chain, only the examined sets can vouch" do
+      # 13 sets whose AMSes validate as far as they were examined: oldest-pass
+      # is nil, and sets 2 and up (the newest and the ten below) are known good.
+      set = fn i ->
+        %Set{
+          instance: i,
+          seal_domain: "lists.example.org",
+          authentication_results: "mx; dmarc=pass header.from=bank.example",
+          ams: %{length: nil, headers: ["from"]}
+        }
+      end
+
+      chain = fn sets ->
+        %ARC.Result{result: :pass, instance: 13, oldest_pass: nil, sets: sets, temperror: false}
+      end
+
+      assert {:ok, %Set{instance: 3}} =
+               ARC.trusted_dmarc_pass(chain.([set.(3)]), ["lists.example.org"], "bank.example")
+
+      assert :error =
+               ARC.trusted_dmarc_pass(chain.([set.(2)]), ["lists.example.org"], "bank.example")
+    end
+
     test "a trusted sealer that recorded dmarc=pass for this From domain", ctx do
       result = ctx |> sealed() |> chain(ctx)
 

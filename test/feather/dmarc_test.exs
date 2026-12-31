@@ -108,6 +108,37 @@ defmodule Feather.DMARCTest do
         assert micros < 10_000_000
       end
     end
+
+    test "a From field over 32 KB is refused unread, in little time and memory" do
+      # Many short pieces: what made the parse take gigabytes.
+      big = String.duplicate("x,", 5_000_000) <> "a@b.test"
+      message = "From: " <> big <> "\r\n\r\nbody\r\n"
+
+      task =
+        Task.async(fn ->
+          {micros, result} = :timer.tc(fn -> Feather.DMARC.from_domain(message) end)
+          {micros, result, :erlang.process_info(self(), :memory)}
+        end)
+
+      {micros, result, {:memory, memory}} = Task.await(task, 30_000)
+      assert result == {:error, :bad_from}
+      assert micros < 1_000_000
+      assert memory < 50_000_000
+
+      # Up to the limit a field is read as before.
+      fits = String.duplicate("x,", 16_000) <> "a@b.test"
+      assert byte_size(fits) <= 32_768
+      assert from(fits) == {:ok, "b.test"}
+    end
+
+    test "a letter or mark that shows as nothing after the domain makes it malformed" do
+      for char <- [0x3164, 0x115F, 0xFFA0, 0x034F, 0xFE0F, 0xE0100] do
+        assert from("ceo@bank.example" <> <<char::utf8>>) == {:error, :bad_from},
+               "U+" <> Integer.to_string(char, 16)
+      end
+
+      assert from("ceo@bänk.example") == {:ok, "bänk.example"}
+    end
   end
 
   describe "aligned?/3" do
