@@ -348,7 +348,15 @@ defmodule Feather.DKIMTest do
           "bh=YQ==; b=YQ==; " <> tag <> "\r\n" <> @message
       end
 
-      for tag <- ["l=" <> digits, "t=" <> digits, "x=" <> digits, "t=+1", "l=-1", "l=1 2", "z=a#{spaces}b"] do
+      for tag <- [
+            "l=" <> digits,
+            "t=" <> digits,
+            "x=" <> digits,
+            "t=+1",
+            "l=-1",
+            "l=1 2",
+            "z=a#{spaces}b"
+          ] do
         {micros, results} = :timer.tc(fn -> verify(field.(tag), %{}) end)
         assert [%Result{result: :permerror}] = results
         assert micros < 2_000_000
@@ -426,7 +434,9 @@ defmodule Feather.DKIMTest do
     end
 
     test ":only_domains examines a bounded number of fields" do
-      field = "DKIM-Signature: v=1; a=rsa-sha256; d=other.example; s=sel; h=from; bh=YQ==; b=YQ==\r\n"
+      field =
+        "DKIM-Signature: v=1; a=rsa-sha256; d=other.example; s=sel; h=from; bh=YQ==; b=YQ==\r\n"
+
       raw = String.duplicate(field, 100_000) <> @message
       seen = :counters.new(1, [])
 
@@ -499,6 +509,24 @@ defmodule Feather.DKIMTest do
         assert [%Result{result: :pass}] = verify(signed, records_for({:rsa, rsa})),
                "failed for c=#{inspect(canon)}"
       end
+    end
+  end
+
+  describe "cost per signature" do
+    test "the From field is read once, not once per signature", %{rsa: key} do
+      # A From of many addresses in one domain, and ten signatures whose
+      # keys don't exist: the sort by alignment parsed From for each.
+      addresses = Enum.map_join(1..20_000, ",\r\n ", &"u#{&1}@example.com")
+      raw = "From: " <> addresses <> "\r\nSubject: x\r\n\r\nbody\r\n"
+      signed = Enum.reduce(1..10, raw, fn n, m -> sign!(m, key, selector: "s#{n}") end)
+
+      {one, _} = :timer.tc(fn -> Feather.DMARC.from_domain(signed) end)
+      {all, results} = :timer.tc(fn -> verify(signed, %{}) end)
+
+      assert length(results) == 10
+      assert Enum.all?(results, &(&1.result == :permerror))
+      # Ten parses would take ten times one; allow for the rest of the work.
+      assert all < one * 4 + 200_000
     end
   end
 end

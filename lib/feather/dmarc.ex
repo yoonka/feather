@@ -107,11 +107,24 @@ defmodule Feather.DMARC do
 
   # The unfolded values of the From fields, read by `Feather.DKIM.Message`
   # so that DMARC judges the same From fields that DKIM signatures cover.
+  # Only the header is parsed: the body, however many lines it has, is cut
+  # off first.
   defp from_fields(message) do
     message
+    |> header_only()
     |> Feather.DKIM.Message.parse()
     |> Feather.DKIM.Message.fields("from")
     |> Enum.map(&(&1 |> Feather.DKIM.Message.value() |> :binary.replace("\r\n", "", [:global])))
+  end
+
+  # The message up to and including the empty line that ends the header,
+  # where a line ends in LF with or without a CR before it, as
+  # `Feather.DKIM.Message` reads it.
+  defp header_only(message) do
+    case :binary.match(message, ["\n\n", "\n\r\n"]) do
+      {pos, len} -> binary_part(message, 0, pos + len)
+      :nomatch -> message
+    end
   end
 
   # A From field is a line or two. One of tens of kilobytes is not read: the
