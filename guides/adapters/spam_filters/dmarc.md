@@ -32,6 +32,7 @@ filter is optional (keep it if you want its score). Place it on the
 | `:timeout` | `3_000` | DNS lookup timeout (ms), for the policy record and DKIM keys. |
 | `:on_spam` | `:reject` | See `FeatherAdapters.SpamFilters.Action`. |
 | `:on_defer` | `:pass` | Action when the policy record can't be looked up. |
+| `:trusted_arc_sealers` | `[]` | Domains whose ARC seal you trust; a failure they vouch for is waived (see below). |
 
 Default scoring:
 
@@ -49,6 +50,7 @@ Default scoring:
 | Several `From:` fields, or addresses in different domains | `{:spam, 10.0, [:dmarc_fail, :multiple_from]}` |
 | No well-formed address in `From:` | `{:spam, 10.0, [:dmarc_fail, :bad_from]}` |
 | SPF *or* DKIM aligned | `{:ham, 0.0, [:dmarc_pass]}` |
+| Both fail, a trusted ARC sealer recorded a pass | `{:ham, 0.0, [:dmarc_fail, :arc_override]}` |
 | Both fail, `p=none` | `{:ham, 0.0, [:dmarc_fail, :p_none]}` |
 | Both fail, `p=quarantine` | `{:spam, 6.0, [:dmarc_fail, :p_quarantine]}` |
 | Both fail, `p=reject` | `{:spam, 10.0, [:dmarc_fail, :p_reject]}` |
@@ -63,6 +65,13 @@ naming a subdomain whose DNS is broken.
 
 A missing or hanging `spfquery` is a temporary SPF error too. Until it is
 fixed, mail whose SPF domain aligns gets the `451` unless it passes by DKIM.
+
+A failure is waived for a trusted ARC sealer when the message's ARC
+chain validates and a set sealed by a listed domain (or a subdomain)
+recorded `dmarc=pass` for the same `From:` domain. The chain comes from
+`meta[:arc]` (`FeatherAdapters.AuthResults.ARC`) or is validated here.
+If one of the chain's keys can't be looked up, the message gets the same
+`451`. See [Set up ARC](../../how_to/set_up_arc.md).
 
 ---
 
