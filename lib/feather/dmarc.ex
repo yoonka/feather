@@ -14,7 +14,8 @@ defmodule Feather.DMARC do
       in different domains. A reader and a signature may each go by a
       different one, so no single domain can vouch for the message (RFC 7489
       §6.6.1).
-    * `{:error, :bad_from}`: the field holds no well-formed address.
+    * `{:error, :bad_from}`: the field holds no well-formed address, or is
+      longer than 32 KB unfolded, which no mail client writes.
 
   Display names, quoted strings and comments are never taken for the address:
 
@@ -106,12 +107,32 @@ defmodule Feather.DMARC do
 
   # The unfolded values of the From fields, read by `Feather.DKIM.Message`
   # so that DMARC judges the same From fields that DKIM signatures cover.
+  # Only the header is parsed: the body, however many lines it has, is cut
+  # off first.
   defp from_fields(message) do
     message
+    |> header_only()
     |> Feather.DKIM.Message.parse()
     |> Feather.DKIM.Message.fields("from")
     |> Enum.map(&(&1 |> Feather.DKIM.Message.value() |> :binary.replace("\r\n", "", [:global])))
   end
+
+  # The message up to and including the empty line that ends the header,
+  # where a line ends in LF with or without a CR before it, as
+  # `Feather.DKIM.Message` reads it.
+  defp header_only(message) do
+    case :binary.match(message, ["\n\n", "\n\r\n"]) do
+      {pos, len} -> binary_part(message, 0, pos + len)
+      :nomatch -> message
+    end
+  end
+
+  # A From field is a line or two. One of tens of kilobytes is not read: the
+  # parse keeps a binary per comma-separated piece, so a field of many short
+  # pieces would cost memory out of proportion to its size.
+  @max_from_size 32_768
+
+  defp domain_of_field(value) when byte_size(value) > @max_from_size, do: {:error, :bad_from}
 
   defp domain_of_field(value) do
     with {:ok, mailboxes} <- mailboxes(value, :text, "", [], []),
@@ -200,11 +221,18 @@ defmodule Feather.DMARC do
   # the address malformed rather than naming some other domain.
   @host_name ~r/\A(?:\[[^\[\]\s]+\]|[\p{L}\p{N}\p{M}_-]+(?:\.[\p{L}\p{N}\p{M}_-]+)*)\z/u
 
+  # Letters and marks that show as nothing: the Hangul fillers, the
+  # combining grapheme joiner, and the variation selectors. After a domain
+  # they would make `bank.example<U+3164>` a domain of its own, with no
+  # DMARC record, that reads as `bank.example`. IDNA 2008 refuses them all.
+  @invisible ~r/[\x{115F}\x{1160}\x{3164}\x{FFA0}\x{034F}\x{180B}-\x{180F}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]/u
+
   defp address_domain(address) do
     with [local, domain] <- :binary.split(address, "@", [:global]),
          true <- trim(local) != "",
          domain = domain |> trim() |> normalize(),
-         true <- String.valid?(domain) and Regex.match?(@host_name, domain) do
+         true <- String.valid?(domain) and Regex.match?(@host_name, domain),
+         false <- Regex.match?(@invisible, domain) do
       {:ok, domain}
     else
       _ -> :error

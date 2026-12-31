@@ -260,6 +260,8 @@ defmodule Feather.DKIM do
   def verify(%Message{} = message, opts) do
     max = Keyword.get(opts, :max_signatures, @default_max_signatures)
     budget = Keyword.get(opts, :timeout, @default_timeout)
+    # Read once: the sort below would otherwise parse From per signature.
+    from = from_domain(message)
 
     message
     |> Message.fields("dkim-signature")
@@ -268,10 +270,13 @@ defmodule Feather.DKIM do
     |> only_domains(opts[:only_domains])
     |> Enum.take(max)
     |> Enum.with_index()
-    |> Enum.sort_by(fn {field, _i} -> not aligned_with_from?(field, message) end)
-    |> Enum.map_reduce({%{}, budget}, fn {field, i}, {body_hashes, budget} ->
-      {result, body_hashes, budget} = verify_field(message, field, body_hashes, budget, opts)
-      {{i, result}, {body_hashes, budget}}
+    |> Enum.sort_by(fn {field, _i} -> not aligned_with_from?(field, from) end)
+    |> then(fn fields -> {fields, length(fields)} end)
+    |> then(fn {fields, count} ->
+      Enum.map_reduce(fields, {%{}, budget, count}, fn {field, i}, {memo, budget, left} ->
+        {result, memo, budget} = verify_field(message, field, memo, {budget, left}, opts)
+        {{i, result}, {memo, budget, left - 1}}
+      end)
     end)
     |> elem(0)
     |> Enum.sort_by(fn {i, _result} -> i end)
@@ -279,14 +284,14 @@ defmodule Feather.DKIM do
   end
 
   # Whether the signature's d= aligns (relaxed) with the From domain.
-  defp aligned_with_from?(field, message) do
-    with {:ok, sig} <- Signature.parse(field),
-         {:ok, from} <- from_domain(message) do
-      Feather.DMARC.aligned?(sig.domain, from, :relaxed)
-    else
-      _ -> false
+  defp aligned_with_from?(field, {:ok, from}) do
+    case Signature.parse(field) do
+      {:ok, sig} -> Feather.DMARC.aligned?(sig.domain, from, :relaxed)
+      {:error, _} -> false
     end
   end
+
+  defp aligned_with_from?(_field, _no_from), do: false
 
   defp from_domain(message) do
     case Message.fields(message, "from") do
@@ -306,7 +311,9 @@ defmodule Feather.DKIM do
     end)
   end
 
-  defp verify_field(message, field, body_hashes, budget, opts) do
+  # `memo` holds what signatures share: the canonical body and its hashes,
+  # and the canonical text of each signed header field.
+  defp verify_field(message, field, memo, {budget, left}, opts) do
     case Signature.parse(field) do
       {:ok, sig} ->
         base = %Result{
@@ -317,17 +324,17 @@ defmodule Feather.DKIM do
           b: Signature.short_b(sig)
         }
 
-        {body_hash, body_hashes} = body_hash(message, sig, body_hashes)
-        {key, budget} = timed_fetch_key(sig, budget, opts)
-        result = check(message, sig, body_hash, body_hashes, key, opts)
-        {fill(base, result), body_hashes, budget}
+        {body_hash, memo} = body_hash(message, sig, memo)
+        {key, budget} = timed_fetch_key(sig, {budget, left}, opts)
+        {result, memo} = check(message, sig, body_hash, memo, key, opts)
+        {fill(base, result), memo, budget}
 
       {:error, reason} ->
-        {unparsed_result(field, reason), body_hashes, budget}
+        {unparsed_result(field, reason), memo, budget}
     end
   end
 
-  defp check(message, sig, body_hash, body_hashes, key, opts) do
+  defp check(message, sig, body_hash, memo, key, opts) do
     now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:second) end)
 
     # The key comes first so every fail carries its t=y (testing) flag.
@@ -336,20 +343,43 @@ defmodule Feather.DKIM do
          :ok <- check_expiration(sig, now) |> with_key(key),
          :ok <- check_body_hash(sig, body_hash) |> with_key(key) do
       fields = Message.select(message, sig.headers, [sig.field])
-      data = Canonicalization.header_data(elem(sig.canonicalization, 0), fields, sig.field)
+      {data, memo} = header_data(elem(sig.canonicalization, 0), fields, sig.field, memo)
 
       cond do
         not Crypto.verify(sig.algorithm, data, sig.signature, key.key) ->
-          {:fail, :bad_signature, key}
+          {{:fail, :bad_signature, key}, memo}
 
         # l= left the end of the body out: anyone can have added it.
-        unsigned_content?(sig, body_hashes) ->
-          {:neutral, :unsigned_content, key}
+        unsigned_content?(sig, memo) ->
+          {{:neutral, :unsigned_content, key}, memo}
 
         true ->
-          {:pass, nil, key}
+          {{:pass, nil, key}, memo}
       end
+    else
+      result -> {result, memo}
     end
+  end
+
+  # `Canonicalization.header_data/3`, with each field's canonical text kept
+  # in `memo`: signatures over the same fields canonicalize them once.
+  defp header_data(hc, fields, signature_field, memo) do
+    {canonical, memo} =
+      Enum.map_reduce(fields, memo, fn field, memo ->
+        key = {:header, hc, field}
+
+        case memo do
+          %{^key => text} ->
+            {text, memo}
+
+          _ ->
+            text = Canonicalization.header(hc, field)
+            {text, Map.put(memo, key, text)}
+        end
+      end)
+
+    data = IO.iodata_to_binary([canonical, Canonicalization.signature_field(hc, signature_field)])
+    {data, memo}
   end
 
   defp with_key(:ok, _key), do: :ok
@@ -410,9 +440,13 @@ defmodule Feather.DKIM do
 
   # The lookup gets what is left of the budget, and only the time it takes
   # is taken from it.
-  defp timed_fetch_key(sig, budget, opts) do
+  # A lookup may take half of the time left while other signatures wait
+  # their turn, so one domain whose DNS doesn't answer can't use it all up;
+  # the last one may take all of it.
+  defp timed_fetch_key(sig, {budget, left}, opts) do
     started = System.monotonic_time(:millisecond)
-    deadline = started + max(budget, 0)
+    share = if left > 1, do: div(budget, 2), else: budget
+    deadline = started + max(share, 0)
     result = fetch_key(sig, Keyword.put(opts, :deadline, deadline))
     {result, budget - (System.monotonic_time(:millisecond) - started)}
   end

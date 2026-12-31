@@ -53,22 +53,36 @@ defmodule Feather.DKIM.Message do
   """
   @spec to_crlf(binary()) :: binary()
   def to_crlf(raw) do
-    if :binary.match(raw, "\n") == :nomatch do
-      raw
-    else
-      raw
-      |> :binary.split("\n", [:global])
-      |> Enum.map(&strip_trailing_cr/1)
-      |> Enum.join("\r\n")
+    # One pass, by the position of each LF: nothing is built per line, so
+    # the cost goes by the size of the message, not by its number of lines.
+    # A message with no bare LF, the usual case, is returned as it is.
+    case bare_lf(raw, 0) do
+      nil -> raw
+      pos -> crlf_from(raw, pos, binary_part(raw, 0, pos))
     end
   end
 
-  defp strip_trailing_cr(line) do
-    size = byte_size(line)
+  # The position of the first LF at or after `from` that no CR precedes.
+  defp bare_lf(raw, from) do
+    case :binary.match(raw, "\n", scope: {from, byte_size(raw) - from}) do
+      :nomatch ->
+        nil
 
-    if size > 0 and :binary.last(line) == ?\r,
-      do: binary_part(line, 0, size - 1),
-      else: line
+      {pos, 1} ->
+        if pos > 0 and :binary.at(raw, pos - 1) == ?\r, do: bare_lf(raw, pos + 1), else: pos
+    end
+  end
+
+  # `acc` holds the converted message up to the bare LF at `pos`. Appending
+  # to a binary in a loop reuses its buffer.
+  defp crlf_from(raw, pos, acc) do
+    acc = <<acc::binary, "\r\n">>
+    from = pos + 1
+
+    case bare_lf(raw, from) do
+      nil -> <<acc::binary, binary_part(raw, from, byte_size(raw) - from)::binary>>
+      next -> crlf_from(raw, next, <<acc::binary, binary_part(raw, from, next - from)::binary>>)
+    end
   end
 
   defp split_fields(""), do: []
