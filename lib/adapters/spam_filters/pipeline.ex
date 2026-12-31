@@ -77,6 +77,12 @@ defmodule FeatherAdapters.SpamFilters.Pipeline do
             tags_field(tags) <> ctx
         )
 
+      {:defer, score, tags} ->
+        Feather.Logger.warning(
+          "[spam] scanner=#{scanner} phase=#{phase} verdict=defer score=#{score}" <>
+            tags_field(tags) <> ctx
+        )
+
       :defer ->
         Feather.Logger.warning(
           "[spam] scanner=#{scanner} phase=#{phase} verdict=defer (scanner unavailable)" <> ctx

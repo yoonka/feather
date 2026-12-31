@@ -55,6 +55,29 @@ defmodule FeatherAdapters.SPFQuery do
   Returns `{:temperror, _}` if the binary is missing, times out, or emits
   output that is not a recognizable SPF verdict.
   """
+  @doc """
+  Logs a warning, once per binary name for the life of the VM, when
+  `bin_name` is not on the PATH. Called when an adapter is set up, so a
+  missing binary is seen at the first connection rather than only in the
+  per-message warnings. Without it every SPF result is `temperror`, and
+  DMARC may answer 451 where an aligned SPF pass was needed.
+  """
+  @spec warn_if_missing(String.t()) :: :ok
+  def warn_if_missing(bin_name) do
+    key = {__MODULE__, :warned, bin_name}
+
+    if System.find_executable(bin_name) == nil and not :persistent_term.get(key, false) do
+      :persistent_term.put(key, true)
+
+      Logger.warning(
+        "SPF: #{bin_name} not found on PATH; every SPF result will be temperror, " <>
+          "and DMARC may defer (451) mail it would otherwise judge"
+      )
+    end
+
+    :ok
+  end
+
   @spec run(String.t(), term(), String.t(), String.t() | nil, timeout()) ::
           {result(), String.t()}
   def run(bin_name, ip, sender, helo, timeout) do

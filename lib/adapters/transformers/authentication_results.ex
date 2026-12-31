@@ -83,6 +83,8 @@ defmodule FeatherAdapters.Transformers.AuthenticationResults do
     "Authentication-Results: #{authserv_id};\r\n\t#{methods}\r\n"
   end
 
+  @max_value_bytes 255
+
   defp render_method(%{method: method, result: result, properties: properties}) do
     base = "#{method}=#{result}"
 
@@ -98,15 +100,49 @@ defmodule FeatherAdapters.Transformers.AuthenticationResults do
     end
   end
 
+  # A token (RFC 2045 §5.1, no tspecials such as "/" and ":"), or an
+  # address, goes as it is; anything else is quoted.
   defp quote_if_needed(v) do
-    str = v |> to_string() |> unfold()
+    str = v |> to_string() |> unfold() |> printable() |> limit(@max_value_bytes)
 
-    if Regex.match?(~r/\A[A-Za-z0-9._@\/+:-]+\z/, str) do
+    if Regex.match?(~r/\A[A-Za-z0-9._@+-]+\z/, str) do
       str
     else
       escaped = String.replace(str, ~r/(["\\])/, "\\\\\\1")
       "\"" <> escaped <> "\""
     end
+  end
+
+  # Values come from the sender (d=, s=, the envelope): control characters
+  # become "?", and so do 8-bit bytes that aren't UTF-8.
+  defp printable(str) do
+    utf8? = String.valid?(str)
+
+    for <<byte <- str>>, into: <<>> do
+      cond do
+        byte < 0x20 or byte == 0x7F -> "?"
+        byte >= 0x80 and not utf8? -> "?"
+        true -> <<byte>>
+      end
+    end
+  end
+
+  # At most `max` bytes, cut between characters: a 2,000-character d= would
+  # otherwise make a line longer than the 998 octets SMTP allows.
+  defp limit(str, max) when byte_size(str) <= max, do: str
+
+  defp limit(str, max) do
+    str
+    |> String.codepoints()
+    |> Enum.reduce_while({0, []}, fn cp, {size, acc} ->
+      if size + byte_size(cp) > max - 3,
+        do: {:halt, {size, acc}},
+        else: {:cont, {size + byte_size(cp), [cp | acc]}}
+    end)
+    |> elem(1)
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+    |> Kernel.<>("...")
   end
 
   # Header values are assembled from remote-controlled input (envelope sender,

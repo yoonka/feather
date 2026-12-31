@@ -4,58 +4,115 @@ defmodule FeatherAdapters.AuthResults.DKIM do
   for rendering by
   `FeatherAdapters.Transformers.AuthenticationResults`.
 
-  Acts at the `DATA` phase. Shells out to
-  [`opendkim-testmsg`](https://opendkim.org/) from the OpenDKIM toolkit.
+  Acts at the `DATA` phase. Verification is done by `Feather.DKIM`, in
+  process; no external tool is needed.
 
   ## Configuration
 
-    * `:bin` — path to `opendkim-testmsg`. Default: `"opendkim-testmsg"`.
-    * `:timeout` — child-process timeout in ms. Default: `10_000`.
+    * `:verifier` — `:builtin` (default) or `:opendkim`. **`:opendkim`
+      is deprecated**: it shells out to `opendkim-testmsg` (see
+      `FeatherAdapters.OpenDKIMTestmsg`), records a single entry with
+      only the first signature's `d=` and `s=`, and will be removed.
+      Setting `:bin` without `:verifier` also selects it, so older
+      configurations keep working.
+    * `:bin` — *(deprecated, `:opendkim` only)* path to
+      `opendkim-testmsg`. Default: `"opendkim-testmsg"`.
+    * `:timeout` — how long the key lookups may take, in ms (with `:opendkim`:
+      the child-process timeout). Default: `5_000` (`10_000`).
+    * `:max_signatures` — signatures checked at most. Default: `10`.
     * `:on_fail` — `:pass_through` (default) or `:reject`.
     * `:on_temperror` — `:pass_through` (default), `:tempfail`, or `:reject`.
 
-  ## Recorded properties
+  ## Recorded entries
 
-  Parsed from the message's `DKIM-Signature:` header(s):
+  One `dkim` entry per `DKIM-Signature:` field (RFC 8601 §2.7.1), top
+  first, or a single `dkim=none` when the message is unsigned. Each
+  carries:
 
-    * `header.d` — signing domain (the `d=` tag).
-    * `header.s` — selector (the `s=` tag).
+    * `reason` — why a signature did not pass, e.g. `"body hash mismatch"`
+    * `header.d` — signing domain (`d=`)
+    * `header.s` — selector (`s=`)
+    * `header.b` — the first eight characters of `b=`, telling apart
+      signatures from the same domain (RFC 6008)
 
-  `opendkim-testmsg` is a coarse tool — it reports overall pass/fail
-  but not per-signature detail. When several signatures are present
-  we record properties from the first one.
+  `FeatherAdapters.AuthResults.DMARC` reads the `header.d` of passing
+  entries for alignment.
+
+  ## On-fail policy
+
+  The policy acts on the message as a whole: it passes when any
+  signature passes. Otherwise a DNS failure is handled by
+  `:on_temperror`, since the signature may pass on a later try, and
+  failing that a `fail` result rejects under `on_fail: :reject`.
+  A signature whose key is marked as testing (`t=y`) is never the
+  reason for a reject (RFC 6376 §3.6.1). A `permerror` (an unusable
+  signature, such as one with no published key) never rejects either:
+  RFC 6376 §6.1 asks verifiers to treat it like an unsigned message. Nor
+  does a `neutral`, a signature that leaves out part of the body (`l=`).
   """
 
   @behaviour FeatherAdapters.Adapter
 
-  alias Feather.Logger
-  alias FeatherAdapters.AuthResults
+  alias Feather.DKIM.Result
+  alias FeatherAdapters.{AuthResults, OpenDKIMTestmsg}
 
-  @default_timeout 10_000
+  @default_timeout 5_000
+  @default_max_signatures 10
 
   @impl true
   def init_session(opts) do
+    if OpenDKIMTestmsg.selected?(opts) do
+      OpenDKIMTestmsg.warn_deprecated(__MODULE__)
+      %{opendkim: OpenDKIMTestmsg.config(opts), opts: opts}
+    else
+      builtin_state(opts)
+    end
+  end
+
+  defp builtin_state(opts) do
     %{
-      bin: Keyword.get(opts, :bin, "opendkim-testmsg"),
-      timeout: Keyword.get(opts, :timeout, @default_timeout),
+      verify_opts:
+        [
+          timeout: Keyword.get(opts, :timeout, @default_timeout),
+          max_signatures: Keyword.get(opts, :max_signatures, @default_max_signatures)
+        ] ++ Keyword.take(opts, [:resolver, :now]),
       opts: opts
     }
   end
 
   @impl true
-  def data(rfc822, meta, state) do
+  def data(rfc822, meta, %{opendkim: config} = state) do
     {result, properties} =
-      case extract_signature_props(rfc822) do
-        [] ->
-          {:none, []}
-
-        props ->
-          {verify(rfc822, state), props}
+      case OpenDKIMTestmsg.first_signature_properties(rfc822) do
+        :none -> {:none, []}
+        props -> {OpenDKIMTestmsg.verify(rfc822, config, "AuthResults.DKIM"), props}
       end
 
     meta = AuthResults.record(meta, :dkim, result, properties)
     AuthResults.log(:dkim, result, meta)
+    policy(result, meta, state)
+  end
 
+  def data(rfc822, meta, state) do
+    results = Feather.DKIM.verify(rfc822, state.verify_opts)
+
+    meta =
+      case results do
+        [] ->
+          AuthResults.record(meta, :dkim, :none, [])
+
+        _ ->
+          Enum.reduce(results, meta, fn r, acc ->
+            AuthResults.record(acc, :dkim, r.result, properties(r))
+          end)
+      end
+
+    overall = overall(results)
+    AuthResults.log(:dkim, overall, meta)
+    policy(overall, meta, state)
+  end
+
+  defp policy(result, meta, state) do
     case AuthResults.apply_policy(:dkim, result, state.opts) do
       :cont -> {:ok, meta, state}
       {:halt, reason} -> {:halt, reason, state}
@@ -65,96 +122,38 @@ defmodule FeatherAdapters.AuthResults.DKIM do
   @impl true
   def format_reason(reason), do: AuthResults.format_reason(reason) || inspect(reason)
 
-  defp verify(rfc822, state) do
-    case System.find_executable(state.bin) do
-      nil ->
-        Logger.warning("AuthResults.DKIM: #{state.bin} not found on PATH")
-        :temperror
-
-      bin ->
-        run(bin, rfc822, state)
-    end
-  end
-
-  defp run(bin, rfc822, state) do
-    with {:ok, tmp} <- Briefly.create() do
-      try do
-        :ok = File.write!(tmp, rfc822)
-        cmd = "#{shell_escape(bin)} < #{shell_escape(tmp)}"
-
-        try do
-          {output, exit_code} =
-            System.cmd("sh", ["-c", cmd], stderr_to_stdout: true, env: [])
-
-          classify(output, exit_code)
-        catch
-          kind, reason ->
-            Logger.warning("AuthResults.DKIM: #{state.bin} crashed (#{kind}): #{inspect(reason)}")
-            :temperror
-        end
-      after
-        _ = File.rm(tmp)
-      end
-    else
-      err ->
-        Logger.warning("AuthResults.DKIM: tempfile creation failed: #{inspect(err)}")
-        :temperror
-    end
-  end
-
-  defp classify(_output, 0), do: :pass
-
-  defp classify(output, _nonzero) do
-    lower = String.downcase(output)
+  @doc false
+  # The result the on-fail policy acts on: pass if any signature passes,
+  # else the most serious remaining problem.
+  @spec overall([Result.t()]) :: AuthResults.result()
+  def overall(results) do
+    counted = Enum.reject(results, &(&1.testing and &1.result == :fail))
+    found = MapSet.new(counted, & &1.result)
 
     cond do
-      String.contains?(lower, "no signature") -> :none
-      true -> :fail
+      :pass in found -> :pass
+      # Before :fail, as the signature may yet pass when tried again.
+      :temperror in found -> :temperror
+      :fail in found -> :fail
+      :neutral in found -> :neutral
+      :permerror in found -> :permerror
+      true -> :none
     end
   end
 
-  # Returns the property list for the FIRST DKIM-Signature header, or [].
-  defp extract_signature_props(rfc822) do
-    {headers, _body} =
-      case :binary.split(rfc822, ["\r\n\r\n", "\n\n"]) do
-        [h, b] -> {h, b}
-        [h] -> {h, ""}
-      end
-
-    unfolded = String.replace(headers, ~r/\r?\n[ \t]+/, " ")
-
-    case Regex.run(~r/(?im)^dkim-signature:[ \t]*(.+)$/m, unfolded) do
-      [_, value] ->
-        tags =
-          value
-          |> String.split(";")
-          |> Enum.map(&String.trim/1)
-          |> Enum.reject(&(&1 == ""))
-          |> Enum.flat_map(fn pair ->
-            case String.split(pair, "=", parts: 2) do
-              [k, v] -> [{String.downcase(String.trim(k)), String.trim(v)}]
-              _ -> []
-            end
-          end)
-          |> Map.new()
-
-        props = []
-        props = if d = tags["d"], do: props ++ [{"header.d", d}], else: props
-        props = if s = tags["s"], do: props ++ [{"header.s", s}], else: props
-        props
-
-      _ ->
-        []
-    end
+  defp properties(%Result{} = r) do
+    # The reason comes first (RFC 8601 §2.2).
+    [
+      r.reason && {"reason", reason_text(r)},
+      r.domain && {"header.d", r.domain},
+      r.selector && {"header.s", r.selector},
+      r.b && {"header.b", r.b}
+    ]
+    |> Enum.reject(&(&1 in [nil, false]))
   end
 
-  defp shell_escape(value) do
-    str = to_string(value)
-
-    if Regex.match?(~r/\A[A-Za-z0-9_@%+=:,.\/-]+\z/, str) do
-      str
-    else
-      "'" <> String.replace(str, "'", "'\\''") <> "'"
-    end
+  defp reason_text(%Result{reason: reason, testing: testing}) do
+    text = reason |> Atom.to_string() |> String.replace("_", " ")
+    if testing, do: text <> " (testing key)", else: text
   end
 end

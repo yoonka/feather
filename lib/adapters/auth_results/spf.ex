@@ -35,8 +35,11 @@ defmodule FeatherAdapters.AuthResults.SPF do
 
   @impl true
   def init_session(opts) do
+    bin = Keyword.get(opts, :spfquery_path, "spfquery")
+    FeatherAdapters.SPFQuery.warn_if_missing(bin)
+
     %{
-      bin: Keyword.get(opts, :spfquery_path, "spfquery"),
+      bin: bin,
       timeout: Keyword.get(opts, :timeout, @default_timeout),
       opts: opts
     }

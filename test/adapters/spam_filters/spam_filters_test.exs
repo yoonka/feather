@@ -76,6 +76,20 @@ defmodule FeatherAdapters.SpamFiltersTest do
       assert FakeFilter.format_reason({:spam_deferred, FakeFilter}) =~ "451"
     end
 
+    test "{:defer, …} follows :on_spam, but a rejection is temporary" do
+      run = fn opts ->
+        FakeFilter.data("b", %{}, FakeFilter.init_session([verdict: {:defer, 7.0, [:t]}] ++ opts))
+      end
+
+      deferred = {:spam_deferred, FakeFilter}
+      assert {:halt, ^deferred, _} = run.([])
+      assert {:halt, ^deferred, _} = run.(on_spam: [{:reject_above, 5.0}, :tag])
+      assert {:halt, ^deferred, _} = run.(on_defer: :pass)
+
+      assert {:ok, meta, _} = run.(on_spam: [{:reject_above, 9.0}, :tag])
+      assert {"X-Spam-Score", "7.0"} in meta[:spam_headers]
+    end
+
     test ":quarantine sets meta flag instead of halting" do
       state = FakeFilter.init_session(verdict: {:spam, 9.0, []}, on_spam: :quarantine)
       assert {:ok, meta, _} = FakeFilter.data("b", %{}, state)

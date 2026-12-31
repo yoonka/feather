@@ -16,8 +16,8 @@ which keeps each scanner narrowly focused on **classification** while
 |---|---|---|
 | [`FeatherAdapters.SpamFilters.DNSBL`](`FeatherAdapters.SpamFilters.DNSBL`)         | `MAIL FROM` | Parallel RBL lookups on the client IP |
 | [`FeatherAdapters.SpamFilters.SPF`](`FeatherAdapters.SpamFilters.SPF`)             | `MAIL FROM` | `spfquery` (libspf2) |
-| [`FeatherAdapters.SpamFilters.DKIM`](`FeatherAdapters.SpamFilters.DKIM`)           | `DATA`      | `opendkim-testmsg` |
-| [`FeatherAdapters.SpamFilters.DMARC`](`FeatherAdapters.SpamFilters.DMARC`)         | `DATA`      | Composes SPF + DKIM verdicts with the published policy record |
+| [`FeatherAdapters.SpamFilters.DKIM`](`FeatherAdapters.SpamFilters.DKIM`)           | `DATA`      | Built in (`Feather.DKIM`); `opendkim-testmsg` deprecated |
+| [`FeatherAdapters.SpamFilters.DMARC`](`FeatherAdapters.SpamFilters.DMARC`)         | `DATA`      | Composes the SPF verdict and its own DKIM check with the published policy record |
 | [`FeatherAdapters.SpamFilters.Rspamd`](`FeatherAdapters.SpamFilters.Rspamd`)       | `DATA`      | HTTP `POST /checkv2` to a Rspamd daemon |
 | [`FeatherAdapters.SpamFilters.SpamAssassin`](`FeatherAdapters.SpamFilters.SpamAssassin`) | `DATA` | `spamc` client to `spamd` |
 | [`FeatherAdapters.SpamFilters.Rules`](`FeatherAdapters.SpamFilters.Rules`)         | `DATA`      | In-process regex rules over headers/body |
@@ -53,7 +53,7 @@ Each adapter implements one or more `classify_*/3` callbacks that
 return a **verdict**:
 
 ```
-:ham | {:ham, score, tags} | {:spam, score, tags} | :defer | :skip
+:ham | {:ham, score, tags} | {:spam, score, tags} | :defer | {:defer, score, tags} | :skip
 ```
 
 The framework hands the verdict + the adapter's options to
@@ -87,7 +87,7 @@ Put cheap envelope-time filters first so confirmed spam never reaches
 IPFilter  →  DNSBL  →  SPF  →  ( DATA ) →  DKIM  →  DMARC  →  Rspamd  →  Rules  →  RelayControl  →  ByDomain
 ```
 
-`DMARC` must run **after** SPF and DKIM — it composes their verdicts.
+`DMARC` must run **after** SPF — it reads its verdict, and verifies DKIM itself.
 `SpamHeaders` belongs on the delivery adapter's `:transformers` list
 so it sees `meta[:spam_headers]` at the moment the message is written.
 

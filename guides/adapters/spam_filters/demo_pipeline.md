@@ -101,13 +101,12 @@ pipeline = [
 ## Operational notes
 
 * **Service requirements.** `DNSBL` needs no daemon — just DNS. `SPF`
-  needs `spfquery` on `$PATH`. `DKIM` needs `opendkim-testmsg`. `Rspamd`
+  needs `spfquery` on `$PATH`. `DKIM` needs only DNS. `Rspamd`
   and `SpamAssassin` each need their own daemon.
 * **Tuning thresholds.** Start permissive (`{:tag_above, n}` only)
   while monitoring `X-Spam-Score`; ratchet to `{:reject_above, n}`
   once the score distribution stabilises.
 * **Dovecot Sieve.** With `SpamHeaders` attached, mailboxes can sort
   on `X-Spam-Flag: YES` to a Junk folder without changing Feather.
-* **DMARC limitation.** `opendkim-testmsg` doesn't surface per-signature
-  `d=`, so DMARC alignment treats any DKIM pass as relaxed-aligned with
-  the From domain. Pair DMARC with Rspamd for strict-alignment use cases.
+* **DMARC and DKIM.** DMARC verifies DKIM signatures itself and aligns
+  on the signing `d=`, so it does not depend on the `DKIM` filter's verdict.
